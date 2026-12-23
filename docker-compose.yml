@@ -1,0 +1,26 @@
+services:
+  nas-temp:
+    build: .
+    pull_policy: build         # 「構築」のたびにイメージを作り直す (プログラム更新を反映させるため)
+    image: nas-temp:latest
+    container_name: nas-temp
+    restart: unless-stopped
+    # NAS のネットワークをそのまま使う (ホストネットワーク)。
+    # ブリッジだと、LAN を複数つないだ NAS では DSM が LAN ごとに経路表を分けるため、
+    # NAS の LAN IP 宛ての SNMP の返事がコンテナに戻らないことがある (docs/TROUBLESHOOTING.md 参照)。
+    # ホストネットワークではポートの対応づけ (ports) は使えないので、HTTP_PORT で待ち受けポートを決める。
+    network_mode: host
+    environment:
+      # 値は同じフォルダの .env から読み込みます (.env.example を参照)
+      SNMP_HOST: 127.0.0.1                          # NAS 自身 (ホストネットワークなので常に 127.0.0.1)
+      SNMP_COMMUNITY: ${SNMP_COMMUNITY:-public}
+      HTTP_PORT: ${HTTP_PORT:-8088}                 # ブラウザから http://<NASのIP>:8088/
+      INTERVAL_SEC: ${INTERVAL_SEC:-60}             # NAS から取得する間隔 (秒) = 画面の現在値の更新間隔
+      TEMP_RECORD_SEC: ${TEMP_RECORD_SEC:-300}      # 温度・CPU を保存する間隔 (秒, この間の平均)
+      LIFE_RECORD_SEC: ${LIFE_RECORD_SEC:-86400}    # SSD 寿命を保存する間隔 (秒)
+      RETENTION_DAYS: ${RETENTION_DAYS:-0}          # 保存期間 (日, 0 = 無期限)
+      TZ: Asia/Tokyo
+    volumes:
+      - ./data:/data           # 温度履歴 (SQLite)
+      - ./app:/app:ro          # プログラムと画面は NAS 上のファイルを直接使う
+                               # (画面の変更は上書きだけで反映、Python の変更は「再起動」で反映)

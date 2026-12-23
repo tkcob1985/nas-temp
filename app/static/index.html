@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Synology 温度モニター</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Synology 温度モニター <span id="version">v1.0.13</span> <span id="copyright">© 2026 karry(tkcob)</span></h1>
+  <div id="meta" class="muted">読み込み中…</div>
+  <div class="head-buttons">
+    <button id="open-data" type="button" class="btn">データ管理</button>
+    <button id="open-settings" type="button" class="btn">設定</button>
+  </div>
+</header>
+
+<main>
+  <div id="error" class="error" hidden></div>
+
+  <section id="setup" class="setup" hidden>
+    <h2>NAS につなぐ設定</h2>
+    <p>NAS の情報をまだ読めません。次の 2 つを行うと表示が始まります。</p>
+    <ol>
+      <li>NAS の管理画面（DSM）で <b>コントロールパネル → 端末と SNMP → SNMP</b> を開き、
+        「SNMP サービスを有効にする」と「SNMPv1、SNMPv2c サービス」にチェックを入れます。
+        「コミュニティ」に好きな英数字を入れて「適用」を押します。</li>
+      <li>同じ文字をここに入れて「つなぐ」を押します。</li>
+    </ol>
+    <form id="setup-form">
+      <label for="community">コミュニティ</label>
+      <input id="community" type="text" maxlength="64" required autocomplete="off" autocapitalize="off" spellcheck="false">
+      <button type="submit" class="btn primary" id="setup-save">つなぐ</button>
+    </form>
+    <p id="setup-message" role="status"></p>
+  </section>
+
+  <div class="row">
+    <section class="now">
+      <h2>現在の温度</h2>
+      <div id="current" class="cards"></div>
+    </section>
+    <section class="state">
+      <h2>状態</h2>
+      <dl id="status" class="status"></dl>
+    </section>
+  </div>
+
+  <section>
+    <h2>ディスクの健康状態 <span class="muted note">代替処理済み・代替待ち・修正不能・CRC エラーは 0 が正常。増えてきたら交換を検討</span></h2>
+    <div class="table-wrap"><table id="health" class="health"></table></div>
+  </section>
+
+  <section>
+    <div class="chart-head">
+      <h2>推移</h2>
+      <div id="ranges" class="ranges">
+        <button data-h="6">6時間</button>
+        <button data-h="24" class="active">24時間</button>
+        <button data-h="168">7日</button>
+        <button data-h="720">30日</button>
+        <button data-h="8760">1年</button>
+        <button data-h="0">全期間</button>
+      </div>
+    </div>
+    <div id="charts" class="charts"></div>
+  </section>
+</main>
+
+<dialog id="settings" aria-labelledby="settings-title">
+  <form>
+    <h2 id="settings-title">記録とグラフの設定</h2>
+    <label class="record-all"><input type="checkbox" id="record-all">
+      <span><b>すべての項目を記録する</b><br><span class="muted" id="record-all-size"></span></span></label>
+    <p class="muted" id="settings-help"></p>
+    <div id="settings-items"></div>
+    <p id="settings-error" class="error" hidden></p>
+    <div class="dialog-foot">
+      <button type="button" class="btn" id="settings-cancel">キャンセル</button>
+      <button type="submit" class="btn primary" id="settings-save">保存</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="data" aria-labelledby="data-title">
+  <h2 id="data-title">記録データの管理</h2>
+  <p class="muted">年を選んで、書き出しや削除ができます。書き出すと、Excel で開ける CSV を ZIP に圧縮してダウンロードします。書き出した ZIP は、あとで読み込んで元に戻せます。</p>
+  <p id="data-size"></p>
+  <div id="data-years"></div>
+  <p id="data-message" class="muted" role="status"></p>
+  <p id="data-error" class="error" hidden></p>
+  <div class="dialog-foot">
+    <button type="button" class="btn danger" id="data-delete">削除</button>
+    <input type="file" id="data-file" accept=".zip,application/zip" hidden>
+    <button type="button" class="btn" id="data-import">読み込む</button>
+    <button type="button" class="btn" id="data-export">書き出す（ZIP）</button>
+    <button type="button" class="btn" id="data-close">閉じる</button>
+  </div>
+</dialog>
+
+<dialog id="confirm-delete" role="alertdialog" aria-labelledby="confirm-title" aria-describedby="confirm-text">
+  <h2 id="confirm-title">本当に削除しますか？</h2>
+  <p id="confirm-text"></p>
+  <p class="bad"><b>書き出していない記録は、元に戻せません。</b>先に書き出しておけば、あとで読み込んで戻せます。</p>
+  <div class="dialog-foot">
+    <button type="button" class="btn" id="confirm-cancel" autofocus>やめる</button>
+    <button type="button" class="btn danger-fill" id="confirm-ok">削除する</button>
+  </div>
+</dialog>
+
+<script src="app.js"></script>
+</body>
+</html>

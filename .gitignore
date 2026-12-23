@@ -1,0 +1,13 @@
+# 秘密情報 (SNMP のコミュニティ名) を含むので登録しない
+.env
+
+# 履歴データ
+data/
+*.db
+
+__pycache__/
+.DS_Store
+env.txt
+
+# 配布用の ZIP (tools/make_zip.py で作る)
+dist/

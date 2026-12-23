@@ -1,0 +1,2 @@
+# NAS (Linux) で使うので改行は LF に統一する
+* text=auto eol=lf

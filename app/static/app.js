@@ -1,0 +1,776 @@
+"use strict";
+
+const COLORS = ["#e4572e", "#2e86de", "#17a589", "#a55eea", "#f39c12", "#8e44ad", "#16a085", "#d35400",
+  "#7f8c8d", "#c2185b", "#5c6bc0", "#7cb342", "#00acc1", "#8d6e63"];
+const colorMap = new Map();
+let hours = 24;
+let interval = 60;
+let hasData = false;  // サーバーが NAS から 1 回でも取得できているか
+
+const $ = (id) => document.getElementById(id);
+const fmtTime = (t, withDate) => new Date(t * 1000).toLocaleString("ja-JP",
+  withDate ? { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }
+           : { hour: "2-digit", minute: "2-digit" });
+// 軸の目盛り: 間隔に合わせて「時刻」「月/日」「年/月」を使い分ける
+function axisLabel(t, step, span) {
+  const d = new Date(t * 1000);
+  if (step >= 28 * 86400) return `${d.getFullYear()}/${d.getMonth() + 1}`;
+  if (step >= 86400) return span > 365 * 86400 ? `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`
+                                               : `${d.getMonth() + 1}/${d.getDate()}`;
+  return span > 86400 ? fmtTime(t, true) : fmtTime(t, false);
+}
+const tipTime = (t, span) => new Date(t * 1000).toLocaleString("ja-JP", span > 365 * 86400
+  ? { year: "numeric", month: "numeric", day: "numeric" }
+  : { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const num = (v) => (v == null ? "—" : Number(v).toLocaleString("ja-JP"));
+
+function colorOf(name) {
+  if (!colorMap.has(name)) colorMap.set(name, COLORS[colorMap.size % COLORS.length]);
+  return colorMap.get(name);
+}
+
+// LAN は「eth1」の名前で記録し、グラフにもそのまま出す (IP アドレスは変わることがあるため)。
+// 設定画面でだけ、どの LAN か分かるように今の IP アドレスを添える
+const lanIp = new Map();
+const labelOf = (name) => {
+  const [id, dir] = name.split(" ");
+  return lanIp.has(id) ? `${id}（${lanIp.get(id)}）${dir}` : name;
+};
+// 記録の間隔 (秒) を「5分」「1時間」「1日」の形にする
+const fmtEvery = (s) => (s % 86400 === 0 ? `${s / 86400}日` : s % 3600 === 0 ? `${s / 3600}時間` : s % 60 === 0 ? `${s / 60}分` : `${s}秒`);
+// 通信量 (KB/秒で記録) は、大きさに合わせて KB と MB を使い分ける
+const fmtRate = (v) => (v >= 1000 ? `${+(v / 1000).toFixed(1)}MB` : `${+v.toFixed(1)}KB`);
+
+function fmtUptime(sec) {
+  if (sec == null) return "—";
+  const d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600);
+  return d ? `${d}日 ${h}時間` : `${h}時間 ${Math.floor(sec % 3600 / 60)}分`;
+}
+
+function lifeBar(v) {
+  if (v == null) return "—";
+  const cls = v <= 10 ? "bad" : v <= 30 ? "warn" : "";
+  return `${v}%<span class="life ${cls}"><i style="width:${v}%"></i></span>`;
+}
+
+// ---- 最初の設定 (SNMP のコミュニティ名) ----------------------------------------
+
+let setupBusy = false;
+$("setup-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const say = (text, bad) => { $("setup-message").textContent = text; $("setup-message").className = bad ? "bad" : "muted"; };
+  setupBusy = $("setup-save").disabled = true;
+  say("NAS につないで確かめています…");
+  try {
+    const res = await fetch("api/community", { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ community: $("community").value.trim() }) });
+    if (!res.ok) throw new Error((await res.json()).error);
+    say("つながりました。最初の値を読んでいます…");
+    for (let i = 0; i < 30; i++) {
+      const r = await (await fetch("api/current")).json();
+      if (r.data && !r.error) { location.reload(); return; }
+      await new Promise((ok) => setTimeout(ok, 1000));
+    }
+    say("つながりましたが、値がまだ読めません。少し待ってから再読み込みしてください。", true);
+  } catch (err) {
+    say(`つながりませんでした: ${err.message}`, true);
+  }
+  setupBusy = $("setup-save").disabled = false;
+});
+
+// ---- 現在値 ----------------------------------------------------------------
+
+async function loadCurrent() {
+  try {
+    const r = await (await fetch("api/current")).json();
+    interval = r.interval_sec || 60;
+    const d = r.data;
+    hasData = !!d;
+    (d?.network || []).forEach((n) => lanIp.set(n.id, n.ip));
+    // 一度も読めていないか、3 分以上読めていないときは、つなぐ設定を出す (たまの失敗では出さない)
+    const failing = !!r.error && (!r.last_success || r.ts - r.last_success >= 180);
+    if (!setupBusy) $("setup").hidden = !failing;
+    const errEl = $("error");
+    errEl.hidden = !r.error || (failing && !r.last_success);
+    if (r.error) {
+      errEl.textContent = `NAS (${r.host}) からの取得に失敗しています: ${r.error}` +
+        (r.last_success ? ` ／ 最終成功 ${fmtTime(r.last_success, true)}` : "");
+    }
+    if (!d) { $("meta").textContent = `${r.host} からの最初の取得を待っています…`; return; }
+
+    $("meta").textContent = `${d.model ?? "Synology"} (${r.host}) ・ ${d.dsm_version ?? ""} ・ ` +
+      `${fmtTime(r.last_success, true)} 更新 ・ ${interval}秒ごと`;
+
+    // CPU 温度が読めない NAS では、代わりにシステム温度を出す
+    const cards = [d.cpu_temperature != null
+        ? { name: "CPU", temp: d.cpu_temperature, sub: "CPU 全体の温度" }
+        : { name: "システム", temp: d.system_temperature, sub: "本体内部温度" },
+      ...d.disks.map((k) => ({ name: k.id, temp: k.temperature,
+        sub: `${k.model} ・ ${k.status}` + (k.remain_life != null ? ` ・ 寿命 ${k.remain_life}%` : "") }))];
+    $("current").innerHTML = cards.map((c) => `
+      <div class="card" style="--c:${colorOf(c.name)}">
+        <div class="name">${esc(c.name)}</div>
+        <div class="value">${c.temp ?? "—"}<small> ℃</small></div>
+        <div class="sub">${esc(c.sub)}</div>
+      </div>`).join("");
+
+    const okCls = (v) => (v === "正常" ? "ok" : "bad");
+    const items = [
+      ["システム", d.system_status, okCls(d.system_status)],
+      ["電源", d.power_status, okCls(d.power_status)],
+      ["システムファン", d.system_fan, okCls(d.system_fan)],
+      ["CPU ファン", d.cpu_fan, okCls(d.cpu_fan)],
+      ["CPU 使用率", d.cpu_usage == null ? "—" : `${d.cpu_usage}%`, ""],
+      ["稼働時間", fmtUptime(d.uptime_sec), ""],
+    ];
+    $("status").innerHTML = items.map(([k, v, c]) =>
+      `<div><dt>${k}</dt><dd class="${c}">${esc(v)}</dd></div>`).join("");
+
+    renderHealth(d);
+  } catch (e) {
+    $("error").hidden = false;
+    $("error").textContent = `サーバーに接続できません: ${e}`;
+  }
+}
+
+function renderHealth(d) {
+  const rows = d.disks.map((k) => ({ name: `${k.id}（${k.type ?? ""}）`, life: k.remain_life, s: k.smart || {} }))
+    .concat((d.smart_unmatched || []).map((s) => ({ name: s.device, life: null, s })));
+  const bad = (v) => (v > 0 ? "bad" : "");
+  $("health").innerHTML = `
+    <tr><th>ディスク</th><th>残り寿命</th><th>通電時間</th><th>代替処理済み</th><th>代替待ち</th><th>修正不能</th><th>CRC エラー</th></tr>` +
+    rows.map(({ name, life, s }) => `
+    <tr>
+      <td>${esc(name)}</td>
+      <td>${life == null ? "対象外" : lifeBar(life)}</td>
+      <td>${s.power_on_hours == null ? "—" : `${num(s.power_on_hours)} 時間（${(s.power_on_hours / 8760).toFixed(1)}年）`}</td>
+      <td class="${bad(s.reallocated)}">${num(s.reallocated)}</td>
+      <td class="${bad(s.pending)}">${num(s.pending)}</td>
+      <td class="${bad(s.uncorrectable)}">${num(s.uncorrectable)}</td>
+      <td class="${bad(s.crc_errors)}">${num(s.crc_errors)}</td>
+    </tr>`).join("");
+}
+
+// ---- グラフ ----------------------------------------------------------------
+
+const PAD = { l: 40, r: 8, t: 6, b: 18 };
+
+// 目盛りの位置: 1 か月以上の間隔は月初め、それより短いものはローカル時刻の区切りに合わせる
+function axisTicks(t0, t1, step) {
+  const out = [];
+  if (step >= 28 * 86400) {
+    const months = Math.round(step / (30.44 * 86400));
+    const d = new Date(t0 * 1000);
+    d.setDate(1); d.setHours(0, 0, 0, 0);
+    d.setMonth(Math.ceil(d.getMonth() / months) * months);
+    while (d.getTime() / 1000 <= t1) {
+      if (d.getTime() / 1000 >= t0) out.push(d.getTime() / 1000);
+      d.setMonth(d.getMonth() + months);
+    }
+    return out;
+  }
+  const tzOff = new Date().getTimezoneOffset() * 60;
+  for (let t = Math.ceil((t0 - tzOff) / step) * step + tzOff; t <= t1; t += step) out.push(t);
+  return out;
+}
+
+function niceStep(range, target) {
+  const raw = range / target, mag = 10 ** Math.floor(Math.log10(raw));
+  return [1, 2, 5, 10].map((m) => m * mag).find((s) => s >= raw) || raw;
+}
+
+class Chart {
+  constructor({ kind, title, unit, fixed, hideWhenEmpty, small, minHours, count, note, prefix, rate }) {
+    // title の {間隔} には、記録の間隔 (5分など) が入る
+    // prefix: 系列名がこれで始まるものだけを描き、凡例からは prefix を省く (ディスクごとのグラフ用)
+    Object.assign(this, { kind, title, unit, fixed, hideWhenEmpty, minHours, count, prefix, rate });
+    this.fmt = rate ? (v) => `${fmtRate(v)}/秒` : (v) => `${v}${unit}`;       // 吹き出しの値
+    this.fmtAxis = rate ? fmtRate : (v) => `${+v.toFixed(1)}${unit}`;           // 縦軸の目盛り
+    this.hidden = new Set();
+    this.names = new Set();  // これまでに見つかった系列 (データのない期間へ動かしても凡例を残す)
+    this.end = null;         // 表示する期間の終わり (秒)。null なら最新に追従する
+    this.seq = this.shown = 0;
+    this.hist = null;
+    this.geom = null;
+    this.el = document.createElement("div");
+    this.el.className = "chart";
+    this.el.dataset.id = this.id = prefix ? `${kind}:${prefix}` : kind;  // 並び順を覚えるための名前
+    this.el.dataset.kind = kind;  // グラフごとの色の目印は CSS で付ける
+    this.el.innerHTML = `<h3 title="ドラッグで並べ替え"><i class="grip" aria-hidden="true"></i><span class="name"></span><span class="past" hidden><span class="period"></span>` +
+      `<button type="button">最新に戻る</button></span></h3>
+      <div class="chart-wrap"><canvas></canvas><div class="tooltip" hidden></div></div>
+      <div class="legend"></div>` + (note ? `<p class="muted note">${esc(note)}</p>` : "");
+    this.setEvery(["volume", "life", "smart"].includes(kind) ? 86400 : 300);  // 読み込むまでは既定の間隔
+    $("charts").appendChild(this.el);
+    this.cv = this.el.querySelector("canvas");
+    this.tip = this.el.querySelector(".tooltip");
+    this.legend = this.el.querySelector(".legend");
+    this.past = this.el.querySelector(".past");
+    this.past.querySelector("button").addEventListener("click", () => this.moveTo(null));
+
+    this.legend.addEventListener("click", (e) => {
+      const n = e.target.closest("span")?.dataset.n;
+      if (!n) return;
+      this.hidden.has(n) ? this.hidden.delete(n) : this.hidden.add(n);
+      this.renderLegend(); this.draw();
+    });
+    this.cv.addEventListener("mousemove", (e) => this.hover(e));
+    this.cv.addEventListener("click", (e) => this.hover(e));
+    this.cv.addEventListener("mouseleave", () => { this.tip.hidden = true; this.draw(); });
+    this.cv.addEventListener("wheel", (e) => this.wheel(e), { passive: false });
+  }
+
+  setEvery(sec) {
+    this.every = sec;
+    this.el.querySelector("h3 .name").textContent = this.title.replace("{間隔}", fmtEvery(sec));
+  }
+
+  // ホイール: 上で過去へ、下で新しい方へ動かす (横スクロールも可)。カーソルのあるグラフだけが動く
+  wheel(e) {
+    const hist = this.hist;
+    if (e.ctrlKey || !hist || hours === 0 || hist.first == null) return;
+    const span = hist.to - hist.from, oldest = hist.first + span;
+    if (oldest >= hist.now) return;  // 全部入りきっているときは、ふつうにページをスクロールする
+    e.preventDefault();
+    const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
+    const px = d * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 100 : 1);
+    if (!px) return;
+    const end = (this.end ?? hist.now) + px / (this.cv.clientWidth - PAD.l - PAD.r) * span;
+    this.moveTo(end >= hist.now ? null : Math.round(Math.max(end, oldest)));
+  }
+
+  moveTo(end) {
+    if (end === this.end) return;
+    this.end = end;
+    this.tip.hidden = true;
+    this.draw();    // 手元のデータですぐ動かし、足りない分は読み込んでから描き直す
+    this.reload();
+  }
+
+  // 動かしている間に読み込みが重ならないよう、1 つ終わってから最後の位置で読み直す
+  async reload() {
+    if (this.loading) { this.again = true; return; }
+    this.loading = true;
+    do { this.again = false; await this.load(); } while (this.again);
+    this.loading = false;
+  }
+
+  // いま表示する期間 [始まり, 終わり]
+  view() {
+    const { from, to, now } = this.hist;
+    const end = this.end ?? now;
+    return hours === 0 ? [from, to] : [end - (to - from), end];
+  }
+
+  async load(pre) {
+    const end = this.end, range = hours, seq = ++this.seq;
+    let hist;
+    try {
+      hist = end == null && pre ? pre : await fetchHistory(this.kind, this.minHours, end);
+    } catch (e) { return; }
+    // 読み込み中に期間を変えた・最新に戻した・新しい結果が先に届いた場合は捨てる
+    if (range !== hours || (end == null) !== (this.end == null) || seq < this.shown) return;
+    this.shown = seq;
+    this.hist = hist;
+    if (hist.interval_sec) this.setEvery(hist.interval_sec);
+    if (this.prefix) {
+      const series = {};
+      for (const [n, pts] of Object.entries(this.hist.series)) {
+        if (diskOf(n) === this.prefix) series[n.slice(this.prefix.length + 1)] = pts;
+      }
+      this.hist = { ...this.hist, series };
+    }
+    Object.keys(this.hist.series).forEach((n) => this.names.add(n));
+    const empty = !Object.keys(this.hist.series).length;
+    // 記録する項目に選ばれていれば、まだ記録がなくてもグラフを出して待っていることを伝える
+    const waiting = hasData && hist.recorded && !this.prefix;
+    this.el.hidden = empty && this.end == null && (hist.recorded === false || (this.hideWhenEmpty && !waiting));
+    if (this.el.hidden) return;
+    this.renderLegend();
+    this.draw();
+  }
+
+  renderLegend() {
+    this.legend.innerHTML = [...this.names].sort().map((n) =>
+      `<span data-n="${esc(n)}" class="${this.hidden.has(n) ? "off" : ""}" style="--c:${colorOf(n)}">` +
+      `<i class="sw"></i>${esc(n)}</span>`).join("");
+  }
+
+  draw(hoverT) {
+    if (this.el.hidden) return;
+    const cv = this.cv, dpr = window.devicePixelRatio || 1;
+    const W = cv.clientWidth, H = cv.clientHeight;
+    cv.width = W * dpr; cv.height = H * dpr;
+    const ctx = cv.getContext("2d");
+    ctx.scale(dpr, dpr);
+    const css = getComputedStyle(document.documentElement);
+    const muted = css.getPropertyValue("--muted"), line = css.getPropertyValue("--line");
+    ctx.font = "11px system-ui, sans-serif";
+
+    const hist = this.hist;
+    const [t0, t1] = hist ? this.view() : [0, 1];
+    this.past.hidden = this.end == null;
+    if (this.end != null) this.past.querySelector(".period").textContent = `${tipTime(t0, t1 - t0)} 〜 ${tipTime(t1, t1 - t0)}`;
+    const series = Object.entries(hist?.series ?? {}).filter(([n]) => !this.hidden.has(n))
+      .map(([n, pts]) => [n, pts.filter(([t]) => t >= t0 - hist.bucket_sec && t <= t1)]);
+    const vals = series.flatMap(([, pts]) => pts.map((p) => p[1]));
+    if (!hist || !vals.length) {
+      ctx.fillStyle = muted; ctx.textAlign = "center";
+      ctx.fillText(hist?.recorded && hist.first == null ? `最初の記録を待っています（${fmtEvery(this.every)}ほどで出ます）`
+        : "この期間のデータはまだありません", W / 2, H / 2);
+      this.geom = null; return;
+    }
+
+    let lo, hi;
+    if (this.fixed) [lo, hi] = this.fixed;
+    else if (this.count) { lo = 0; hi = Math.max(4, Math.ceil(Math.max(...vals) * 1.2)); }  // 件数は 0 から
+    else if (this.rate) { lo = 0; hi = Math.max(1, ...vals) * 1.05; }
+    else {
+      lo = Math.floor(Math.min(...vals) - 2); hi = Math.ceil(Math.max(...vals) + 2);
+      if (this.unit === "%") { lo = Math.max(0, lo); hi = Math.min(100, hi); }
+    }
+    let yStep = niceStep(hi - lo, H < 200 ? 3 : 5);
+    if (this.count) yStep = Math.max(1, Math.round(yStep));
+    lo = Math.floor(lo / yStep) * yStep; hi = Math.ceil(hi / yStep) * yStep;
+    const x = (t) => PAD.l + (t - t0) / (t1 - t0) * (W - PAD.l - PAD.r);
+    const y = (v) => PAD.t + (hi - v) / (hi - lo) * (H - PAD.t - PAD.b);
+    const gap = Math.max(hist.gap_sec ?? hist.bucket_sec * 3, 180);  // これより空いたら、記録が途切れているとみなす
+    this.geom = { t0, t1, W, series, gap };
+
+    // グリッドと Y 軸
+    ctx.strokeStyle = line; ctx.fillStyle = muted; ctx.lineWidth = 1;
+    ctx.textAlign = "right"; ctx.textBaseline = "middle";
+    for (let v = lo; v <= hi + 1e-9; v += yStep) {
+      ctx.beginPath(); ctx.moveTo(PAD.l, y(v) + .5); ctx.lineTo(W - PAD.r, y(v) + .5); ctx.stroke();
+      ctx.fillText(this.fmtAxis(v), PAD.l - 6, y(v));
+    }
+    // X 軸
+    const span = t1 - t0, D = 86400;
+    const steps = [600, 1800, 3600, 3 * 3600, 6 * 3600, 12 * 3600, D, 2 * D, 7 * D, 14 * D,
+                   30 * D, 91 * D, 182 * D, 365 * D, 730 * D, 1826 * D];
+    const xStep = steps.find((s) => span / s <= Math.max(3, (W - PAD.l) / 90)) || 3652 * D;
+    ctx.textAlign = "center"; ctx.textBaseline = "top";
+    for (const t of axisTicks(t0, t1, xStep)) ctx.fillText(axisLabel(t, xStep, span), x(t), H - PAD.b + 4);
+
+    // 系列 (取得間隔の 3 倍以上空いたら線を切り、孤立点は丸で描く)
+    ctx.save();
+    ctx.beginPath(); ctx.rect(PAD.l - 3, 0, W - PAD.l - PAD.r + 6, H); ctx.clip();  // 期間の外にはみ出さない
+    ctx.lineWidth = 2; ctx.lineJoin = "round";
+    for (const [name, pts] of series) {
+      ctx.strokeStyle = ctx.fillStyle = colorOf(name);
+      ctx.beginPath();
+      pts.forEach(([t, v], i) => {
+        if (i === 0 || t - pts[i - 1][0] > gap) ctx.moveTo(x(t), y(v));
+        else {
+          // 件数は階段状に描く (増えた日に垂直に上がるので、いつ増えたかが分かる)
+          if (this.count) ctx.lineTo(x(t), y(pts[i - 1][1]));
+          ctx.lineTo(x(t), y(v));
+        }
+      });
+      ctx.stroke();
+      pts.forEach(([t, v], i) => {
+        const prev = i > 0 && t - pts[i - 1][0] <= gap;
+        const next = i < pts.length - 1 && pts[i + 1][0] - t <= gap;
+        if (!prev && !next) { ctx.beginPath(); ctx.arc(x(t), y(v), 3, 0, Math.PI * 2); ctx.fill(); }
+      });
+    }
+
+    ctx.restore();
+
+    if (hoverT != null) {
+      ctx.strokeStyle = muted; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(x(hoverT) + .5, PAD.t); ctx.lineTo(x(hoverT) + .5, H - PAD.b); ctx.stroke();
+    }
+  }
+
+  hover(e) {
+    const g = this.geom;
+    if (!g) return;
+    const rect = this.cv.getBoundingClientRect(), mx = e.clientX - rect.left;
+    const t = g.t0 + (mx - PAD.l) / (g.W - PAD.l - PAD.r) * (g.t1 - g.t0);
+    const nearest = (pts) => pts.reduce((b, p) => (!b || Math.abs(p[0] - t) < Math.abs(b[0] - t) ? p : b), null);
+    // 全系列でカーソルに一番近い記録の時刻に合わせる。近くに記録がなければカーソルの時刻のまま出す
+    // (途中から記録を始めた項目や、欠けている項目があっても、ほかの項目の値は見られるようにする)
+    const reach = Math.max(g.gap, 8 / (g.W - PAD.l - PAD.r) * (g.t1 - g.t0));
+    const best = nearest(g.series.map(([, pts]) => nearest(pts)).filter(Boolean));
+    const ht = best && Math.abs(best[0] - t) <= reach ? best[0] : Math.min(g.t1, Math.max(g.t0, t));
+    const hits = g.series.map(([n, pts]) => {
+      const p = pts.reduce((b, q) => (!b || Math.abs(q[0] - ht) < Math.abs(b[0] - ht) ? q : b), null);
+      return [n, p && Math.abs(p[0] - ht) <= g.gap ? p : null];
+    });
+    this.draw(ht);
+    this.tip.innerHTML = `<div>${tipTime(ht, g.t1 - g.t0)}</div>` + hits.map(([n, p]) =>
+      `<div style="--c:${colorOf(n)}"><i class="sw"></i>${esc(n)}: <b>${p ? this.fmt(p[1]) : "記録なし"}</b></div>`).join("");
+    this.tip.hidden = false;
+    const left = mx + 14 + this.tip.offsetWidth > rect.width ? mx - this.tip.offsetWidth - 14 : mx + 14;
+    this.tip.style.left = `${left}px`; this.tip.style.top = "10px";
+  }
+}
+
+// 寿命のように記録が粗いものは、短い期間を選んでも最低 minHours 分を表示する
+async function fetchHistory(kind, minHours, end) {
+  const h = hours === 0 ? 0 : Math.max(hours, minHours || 0);
+  return (await fetch(`api/history?kind=${kind}&hours=${h}` + (end == null ? "" : `&to=${end}`))).json();
+}
+
+const charts = [
+  new Chart({ kind: "temp", title: "温度（{間隔}ごとの平均）", unit: "℃" }),
+  new Chart({ kind: "cpu", title: "使用率（{間隔}ごとの平均）", unit: "%", fixed: [0, 100], small: true }),
+  new Chart({ kind: "net", title: "通信量（1秒あたり・{間隔}ごとの平均）", rate: true, hideWhenEmpty: true, small: true }),
+  new Chart({ kind: "volume", title: "ボリューム使用率（{間隔}ごと）", unit: "%", fixed: [0, 100],
+              hideWhenEmpty: true, small: true, minHours: 720 }),
+  new Chart({ kind: "life", title: "SSD の残り寿命（{間隔}ごと）", unit: "%",
+              hideWhenEmpty: true, small: true, minHours: 720 }),
+];
+
+// ディスクのエラー数はディスクごとに 1 つずつグラフを作る (ディスクは記録された系列名から見つける)
+// 系列名は「Disk 1 代替処理済み」の形 (server.py の SMART_LABELS)。「CRC エラー」は空白を含むので、
+// 項目名を後ろから照らし合わせてディスク名を取り出す
+const SMART_LABELS = ["代替処理済み", "代替待ち", "修正不能", "CRC エラー"];
+const diskOf = (name) => {
+  const label = SMART_LABELS.find((l) => name.endsWith(" " + l));
+  return label ? name.slice(0, -(label.length + 1)) : name.slice(0, name.lastIndexOf(" "));
+};
+const SMART_MIN_HOURS = 720;
+const smartCharts = new Map();  // ディスク名 -> Chart
+async function loadSmartCharts() {
+  let hist;
+  try { hist = await fetchHistory("smart", SMART_MIN_HOURS); } catch (e) { return; }
+  const disks = [...new Set(Object.keys(hist.series).map(diskOf))]
+    .sort((a, b) => a.localeCompare(b, "ja", { numeric: true }));
+  for (const disk of disks) {
+    if (!smartCharts.has(disk)) {
+      smartCharts.set(disk, new Chart({ kind: "smart", prefix: disk, title: `${disk} のエラー数（{間隔}ごと）`,
+        unit: "件", hideWhenEmpty: true, small: true, minHours: SMART_MIN_HOURS, count: true,
+        note: "線が上がったところがエラーの増えたとき。寿命とエラー数は最低30日分を表示" }));
+    }
+  }
+  applyOrder();
+  await Promise.all([...smartCharts.values()].map((c) => c.load(hist)));
+}
+
+// ---- グラフの並べ替え --------------------------------------------------------
+// 見出しをつかんで動かす。グラフの上はカーソルとホイールの操作に使うので、つかめるのは見出しだけ。
+// 要素は動かさず CSS の order だけを変え、並び順はブラウザに覚えさせる
+const ORDER_KEY = "nas-temp.order";
+const chartEls = () => [...$("charts").children];
+let chartOrder = [];
+try {
+  const saved = JSON.parse(localStorage.getItem(ORDER_KEY));
+  if (Array.isArray(saved)) chartOrder = saved.filter((id) => typeof id === "string");
+} catch (e) { /* 既定の並びのまま */ }
+
+function applyOrder() {
+  // まだ覚えていないグラフ (増えたディスクなど) は最後に並べる
+  const ids = chartEls().map((el) => el.dataset.id);
+  const all = [...chartOrder, ...ids.filter((id) => !chartOrder.includes(id))];
+  chartEls().forEach((el) => { el.style.order = all.indexOf(el.dataset.id); });
+  return all;
+}
+applyOrder();
+
+// つかんだグラフの写し. カーソルについて動き、元の場所には入る位置を示す枠が残る
+function dragGhost(el, e) {
+  const box = el.getBoundingClientRect(), ghost = el.cloneNode(true);
+  const from = el.querySelectorAll("canvas");
+  ghost.querySelectorAll("canvas").forEach((c, i) => {  // 描いた線は複製されないので写す
+    if (from[i].width && from[i].height) c.getContext("2d").drawImage(from[i], 0, 0);
+  });
+  ghost.classList.add("ghost");
+  ghost.style.width = `${box.width}px`;
+  ghost.style.height = `${box.height}px`;
+  document.body.append(ghost);
+  const dx = e.clientX - box.left, dy = e.clientY - box.top;
+  return { move: (x, y) => { ghost.style.transform = `translate(${x - dx}px, ${y - dy}px)`; },
+           remove: () => ghost.remove() };
+}
+
+$("charts").addEventListener("pointerdown", (e) => {
+  const head = e.target.closest("h3");
+  if (!head || e.button !== 0 || e.target.closest("button")) return;
+  const el = head.closest(".chart"), id = el.dataset.id, before = chartOrder;
+  let moving = false, ghost;
+  const move = (ev) => {
+    if (ev.pointerId !== e.pointerId) return;
+    if (!moving) {
+      if (Math.hypot(ev.clientX - e.clientX, ev.clientY - e.clientY) < 6) return;  // ただのクリックでは動かさない
+      moving = true;
+      ghost = dragGhost(el, e);
+      el.classList.add("dragging");
+      document.body.classList.add("sorting");
+    }
+    ghost.move(ev.clientX, ev.clientY);
+    if (ev.clientY < 40) window.scrollBy(0, -15);
+    else if (ev.clientY > window.innerHeight - 40) window.scrollBy(0, 15);
+    const over = document.elementFromPoint(ev.clientX, ev.clientY)?.closest(".chart");
+    if (!over || over === el) return;
+    const all = applyOrder(), from = all.indexOf(id), to = all.indexOf(over.dataset.id);
+    all.splice(from, 1);
+    all.splice(to, 0, id);
+    chartOrder = all;
+    applyOrder();
+  };
+  const finish = (cancel) => {
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", up);
+    window.removeEventListener("pointercancel", abort);
+    window.removeEventListener("keydown", key);
+    if (!moving) return;
+    ghost.remove();
+    el.classList.remove("dragging");
+    document.body.classList.remove("sorting");
+    if (cancel) { chartOrder = before; applyOrder(); return; }
+    try { localStorage.setItem(ORDER_KEY, JSON.stringify(chartOrder)); } catch (err) { /* 覚えられなくても表示は変える */ }
+  };
+  const up = (ev) => { if (ev.pointerId === e.pointerId) finish(false); };
+  const abort = (ev) => { if (ev.pointerId === e.pointerId) finish(true); };
+  const key = (ev) => { if (ev.key === "Escape") finish(true); };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", up);
+  window.addEventListener("pointercancel", abort);
+  window.addEventListener("keydown", key);
+});
+
+// 記録や設定が変わったとき: なくなった項目が凡例に残らないよう、系列名を集め直して最新の表示に戻す
+function resetCharts() {
+  [...charts, ...smartCharts.values()].forEach((c) => { c.names.clear(); c.end = null; });
+  loadCharts();
+}
+
+const loadCharts = () => Promise.all([...charts.map((c) => c.load()), loadSmartCharts()]);
+
+window.addEventListener("resize", () => [...charts, ...smartCharts.values()].forEach((c) => c.draw()));
+// 選んだ期間はブラウザに覚えさせ、次に開いたときも同じ期間で表示する (保存できない環境では 24 時間から)
+const RANGE_KEY = "nas-temp.hours";
+const markRange = () => document.querySelectorAll("#ranges button")
+  .forEach((b) => b.classList.toggle("active", +b.dataset.h === hours));
+try {
+  const saved = localStorage.getItem(RANGE_KEY);
+  if ([...document.querySelectorAll("#ranges button")].some((b) => b.dataset.h === saved)) hours = +saved;
+} catch (e) { /* 既定のまま */ }
+markRange();
+
+$("ranges").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  hours = +b.dataset.h;
+  markRange();
+  try { localStorage.setItem(RANGE_KEY, b.dataset.h); } catch (e) { /* 覚えられなくても表示は変える */ }
+  [...charts, ...smartCharts.values()].forEach((c) => { c.end = null; });  // 期間を選び直したら最新に戻す
+  loadCharts();
+});
+
+// ---- 設定画面 ----------------------------------------------------------------
+
+// 項目の種類 (kind) ごとに、入るグラフの名前と単位を決める。エラー数だけはディスクごとに分かれる
+const GROUPS = {
+  temp: ["温度", "℃"], cpu: ["使用率", "%"], net: ["通信量", ""], volume: ["ボリューム使用率", "%"],
+  life: ["SSD の残り寿命", "%"], smart: ["のエラー数", "件"],
+};
+const itemValue = (i) => (i.value == null ? "—" : i.kind === "net" ? `${fmtRate(i.value)}/秒`
+  : `${num(i.value)}${GROUPS[i.kind][1]}`);
+const settingsBox = $("settings");
+
+function settingsError(msg) {
+  $("settings-error").hidden = !msg;
+  $("settings-error").textContent = msg || "";
+}
+
+// 「すべての項目を記録する」のオン・オフで、下のチェックの意味が変わることを伝える
+function settingsHelp() {
+  $("settings-help").textContent = $("record-all").checked
+    ? "チェックした項目だけをグラフに出します（種類に合ったグラフに自動で入ります）。外した項目も記録は続くので、あとからチェックすれば過去の分も見られます。"
+    : "チェックした項目だけを記録し、種類に合ったグラフに自動で出します。外した項目は記録もグラフ表示も止めますが、それまでの記録は消えません。";
+}
+$("record-all").addEventListener("change", settingsHelp);
+
+// グラフごとの記録の間隔。選べる間隔が 1 つだけの種類は固定
+let recordKinds = [];  // この NAS で取れる項目の種類 (容量の目安の計算用)
+function everyField(kind, title, { sec, options }) {
+  if (options.length < 2) return `<p class="every">記録の間隔<span>${fmtEvery(sec)}ごと（固定）</span></p>`;
+  return `<p class="every">記録の間隔<select data-every="${kind}" data-saved="${sec}" aria-label="${esc(title)}の記録の間隔">` +
+    options.map((s) => `<option value="${s}"${s === sec ? " selected" : ""}>${fmtEvery(s)}ごと</option>`).join("") + "</select></p>";
+}
+// 1 件あたり約 67 バイト (5 分ごとの 1 項目で 1 年に約 7 MB)
+function settingsSize(every) {
+  const of = (k) => +(document.querySelector(`select[data-every="${k}"]`)?.value ?? every[k].sec);
+  const mb = recordKinds.reduce((sum, k) => sum + 365 * 86400 / of(k) * 67 / 1e6, 0);
+  $("record-all-size").textContent = `グラフに出さない項目も記録します。この NAS では全部で 1 年に約 ${Math.max(1, Math.round(mb))} MB です。`;
+}
+
+$("open-settings").addEventListener("click", async () => {
+  settingsError("");
+  $("settings-items").innerHTML = "";
+  $("record-all").disabled = true;
+  $("settings-save").disabled = true;
+  settingsBox.showModal();
+  try {
+    const { items, record_all: all, intervals } = await (await fetch("api/settings")).json();
+    $("record-all").checked = $("record-all").defaultChecked = all;
+    settingsHelp();
+    if (!items.length) { settingsError("NAS からの最初の取得を待っています。少し待ってから開き直してください。"); return; }
+    const groups = new Map();
+    for (const i of items) {
+      const disk = i.kind === "smart" ? diskOf(i.sensor) : "";
+      const title = disk ? `${disk} ${GROUPS.smart[0]}` : GROUPS[i.kind][0];
+      if (!groups.has(title)) groups.set(title, []);
+      groups.get(title).push({ ...i, name: disk ? i.sensor.slice(disk.length + 1) : labelOf(i.sensor) });
+    }
+    const hasCpuTemp = items.some((i) => i.id === "temp:CPU");
+    const systemNote = `<p class="muted note">※「システム」は、CPU とディスクのうち一番熱いものとほぼ同じ値です。` +
+      (hasCpuTemp ? "「CPU」を記録していれば、選ぶ必要はありません。" : "この NAS では CPU の温度が読めないので、代わりに使います。") + "</p>";
+    $("settings-items").innerHTML = [...groups].map(([title, list]) => `
+      <fieldset data-kind="${list[0].kind}"><legend>グラフ「${esc(title)}」</legend>` + list.map((i) => `
+        <label><input type="checkbox" data-id="${esc(i.id)}"${i.recorded ? " checked" : ""}>${esc(i.name)}
+          <span class="now-value">${itemValue(i)}</span></label>`).join("") +
+        (list.some((i) => i.id === "temp:システム") ? systemNote : "") + `
+        ${everyField(list[0].kind, title, intervals[list[0].kind])}
+      </fieldset>`).join("");
+    recordKinds = items.map((i) => i.kind);
+    settingsSize(intervals);
+    // エラー数の間隔は全ディスクで共通なので、1 つ変えたらほかのディスクもそろえる
+    $("settings-items").onchange = (e) => {
+      const kind = e.target.dataset.every;
+      if (!kind) return;
+      $("settings-items").querySelectorAll(`select[data-every="${kind}"]`).forEach((s) => { s.value = e.target.value; });
+      settingsSize(intervals);
+    };
+    $("record-all").disabled = false;
+    $("settings-save").disabled = false;
+  } catch (e) { settingsError(`設定を読み込めません: ${e}`); }
+});
+
+$("settings-cancel").addEventListener("click", () => settingsBox.close());
+
+settingsBox.querySelector("form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const body = {};
+  // 変えた項目だけを送る (触っていない項目は、既定の自動切り替えのままにする)
+  settingsBox.querySelectorAll("input[data-id]").forEach((c) => {
+    if (c.checked !== c.defaultChecked) body[c.dataset.id] = c.checked;
+  });
+  if ($("record-all").checked !== $("record-all").defaultChecked) body.record_all = $("record-all").checked;
+  const every = {};
+  settingsBox.querySelectorAll("select[data-every]").forEach((s) => {
+    if (s.value !== s.dataset.saved) every[s.dataset.every] = +s.value;
+  });
+  if (Object.keys(every).length) body.intervals = every;
+  $("settings-save").disabled = true;
+  try {
+    const res = await fetch("api/settings", { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (!res.ok) throw new Error((await res.json()).error);
+    settingsBox.close();
+    resetCharts();
+  } catch (err) {
+    settingsError(`保存できませんでした: ${err.message}`);
+    $("settings-save").disabled = false;
+  }
+});
+
+// ---- 記録データの管理 --------------------------------------------------------
+
+const dataBox = $("data"), confirmBox = $("confirm-delete");
+const fmtSize = (b) => (b >= 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1e3))} KB`);
+const fmtDay = (t) => new Date(t * 1000).toLocaleDateString("ja-JP", { month: "numeric", day: "numeric" });
+let dataYears = [];
+const pickedYears = () => [...dataBox.querySelectorAll("input:checked")]
+  .map((c) => dataYears.find((y) => y.year === +c.value));
+
+function dataError(msg) { $("data-error").hidden = !msg; $("data-error").textContent = msg || ""; }
+function dataButtons(busy) {
+  const none = !pickedYears().length;
+  $("data-delete").disabled = $("data-export").disabled = busy || none;
+  $("data-import").disabled = busy;
+  dataBox.querySelectorAll("input").forEach((c) => { c.disabled = busy; });
+}
+
+function renderData({ size, years }) {
+  dataYears = years;
+  $("data-size").textContent = years.length ? `データベースの大きさ: ${fmtSize(size)}` : "記録はまだありません。";
+  $("data-years").innerHTML = years.map((y) => `
+    <label><input type="checkbox" value="${y.year}">${y.year}年（${fmtDay(y.first)}〜${fmtDay(y.last)}）
+      <span class="now-value">${num(y.count)}件・約${fmtSize(y.size)}</span></label>`).join("");
+  dataButtons(false);
+}
+
+$("open-data").addEventListener("click", async () => {
+  dataError(""); $("data-message").textContent = ""; $("data-size").textContent = "読み込み中…";
+  $("data-years").innerHTML = "";
+  dataButtons(true);
+  dataBox.showModal();
+  try { renderData(await (await fetch("api/data")).json()); }
+  catch (e) { $("data-size").textContent = ""; dataError(`読み込めません: ${e.message}`); }
+});
+$("data-years").addEventListener("change", () => dataButtons(false));
+$("data-close").addEventListener("click", () => dataBox.close());
+
+$("data-export").addEventListener("click", () => {
+  const a = document.createElement("a");
+  a.href = `api/data/export?years=${pickedYears().map((y) => y.year).join(",")}`;
+  a.download = "";
+  a.click();
+  $("data-message").textContent = "書き出しています。1年分で数秒〜数十秒かかり、できるとダウンロードが始まります。";
+});
+
+$("data-import").addEventListener("click", () => $("data-file").click());
+$("data-file").addEventListener("change", async () => {
+  const file = $("data-file").files[0];
+  $("data-file").value = "";  // 同じファイルをもう一度選べるように
+  if (!file) return;
+  dataError(""); $("data-message").textContent = "";
+  if (!/\.zip$/i.test(file.name) || file.size > 50e6) { dataError("この画面から書き出した ZIP（50 MB まで）を選んでください。"); return; }
+  $("data-message").textContent = `${file.name} を読み込んでいます。終わるまでお待ちください…`;
+  dataButtons(true);
+  try {
+    const res = await fetch("api/data/import", { method: "POST", headers: { "Content-Type": "application/zip" }, body: file });
+    const r = await res.json();
+    if (!res.ok) throw new Error(r.error);
+    renderData(r);
+    $("data-message").textContent = `${num(r.added)}件を読み込みました。` +
+      (r.skipped ? `${num(r.skipped)}件はすでに記録があるため、今ある方を残しました。` : "");
+    resetCharts();
+  } catch (e) {
+    $("data-message").textContent = "";
+    dataError(`読み込めませんでした: ${e.message}`);
+    dataButtons(false);
+  }
+});
+
+$("data-delete").addEventListener("click", () => {
+  const picked = pickedYears(), count = picked.reduce((s, y) => s + y.count, 0);
+  const thisYear = picked.some((y) => y.year === new Date().getFullYear());
+  $("confirm-text").textContent = `${picked.map((y) => `${y.year}年`).join("・")}の記録 ${num(count)}件を削除します。` +
+    "設定で外している項目の記録も含みます。" + (thisYear ? "今年の分は、今日までの記録がすべて消えます。" : "");
+  confirmBox.showModal();
+});
+$("confirm-cancel").addEventListener("click", () => confirmBox.close());
+$("confirm-ok").addEventListener("click", async () => {
+  const years = pickedYears().map((y) => y.year);
+  confirmBox.close();
+  dataError(""); $("data-message").textContent = "削除しています。終わるまでお待ちください…";
+  dataButtons(true);
+  try {
+    const res = await fetch("api/data/delete", { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify({ years }) });
+    const r = await res.json();
+    if (!res.ok) throw new Error(r.error);
+    renderData(r);
+    $("data-message").textContent = `${num(r.deleted)}件を削除しました。`;
+    resetCharts();
+  } catch (e) {
+    $("data-message").textContent = "";
+    dataError(`削除の結果を確認できませんでした: ${e.message}`);
+    dataButtons(false);
+  }
+});
+
+// ---- 自動更新 ----------------------------------------------------------------
+
+async function tick() {
+  await loadCurrent();
+  await loadCharts();
+  setTimeout(tick, Math.max(15, Math.min(interval, 300)) * 1000);
+}
+tick();
