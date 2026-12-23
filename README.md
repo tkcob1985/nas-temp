@@ -217,6 +217,7 @@ tools/make_zip.py  配布用の ZIP と手順書を作る
 docs/TROUBLESHOOTING.md  つまずきやすい点と解決方法
 docs/OTHER_NAS.md  ほかのメーカーの NAS で使う場合の注意点（未検証）
 CHANGELOG.md       バージョンごとの変更点
+social-preview.png  SNS などにリンクを貼ったときに出る画像
 Dockerfile, docker-compose.yml
 ```
 
