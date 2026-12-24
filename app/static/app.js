@@ -4,6 +4,7 @@ const COLORS = ["#e4572e", "#2e86de", "#17a589", "#a55eea", "#f39c12", "#8e44ad"
   "#7f8c8d", "#c2185b", "#5c6bc0", "#7cb342", "#00acc1", "#8d6e63"];
 const colorMap = new Map();
 let hours = 24;
+let smooth = false;  // グラフの線をなめらかにつなぐか
 let interval = 60;
 let hasData = false;  // サーバーが NAS から 1 回でも取得できているか
 
@@ -395,7 +396,8 @@ class Chart {
     for (const [name, pts] of series) {
       ctx.strokeStyle = ctx.fillStyle = colorOf(name);
       ctx.beginPath();
-      pts.forEach(([t, v], i) => {
+      if (smooth && !this.count) smoothLine(ctx, pts, x, y, gap);
+      else pts.forEach(([t, v], i) => {
         if (i === 0 || t - pts[i - 1][0] > gap) ctx.moveTo(x(t), y(v));
         else {
           // 件数は階段状に描く (増えた日に垂直に上がるので、いつ増えたかが分かる)
@@ -441,6 +443,32 @@ class Chart {
     const room = rect.width - this.tip.offsetWidth;  // 狭い画面でも、吹き出しがグラフからはみ出さないようにする
     const left = Math.max(0, mx + 14 > room ? Math.min(room, mx - this.tip.offsetWidth - 14) : mx + 14);
     this.tip.style.left = `${left}px`; this.tip.style.top = "10px";
+  }
+}
+
+// 記録の点を必ず通る、なめらかな曲線を引く (単調 3 次補間)。山と谷では傾きを 0 にするので、
+// 曲線が実際の最高・最低をはみ出すことはない。gap より空いたところでは線を切る
+function smoothLine(ctx, pts, x, y, gap) {
+  for (let s = 0, e; s < pts.length; s = e) {
+    for (e = s + 1; e < pts.length && pts[e][0] - pts[e - 1][0] <= gap;) e++;
+    const p = pts.slice(s, e).map(([t, v]) => [x(t), y(v)]);
+    const h = [], d = [];  // となりの点までの幅と傾き
+    for (let i = 0; i < p.length - 1; i++) {
+      h.push(p[i + 1][0] - p[i][0]);
+      d.push((p[i + 1][1] - p[i][1]) / h[i]);
+    }
+    const m = p.map((_, i) => {  // 各点での曲線の傾き
+      if (i === 0 || i === p.length - 1) return d[i ? i - 1 : 0] ?? 0;
+      const a = d[i - 1], b = d[i];
+      if (a * b <= 0) return 0;
+      const mean = (a * h[i] + b * h[i - 1]) / (h[i - 1] + h[i]);
+      return Math.sign(a) * Math.min(2 * Math.abs(a), 2 * Math.abs(b), Math.abs(mean));
+    });
+    ctx.moveTo(p[0][0], p[0][1]);
+    for (let i = 0; i < p.length - 1; i++) {
+      const k = h[i] / 3;
+      ctx.bezierCurveTo(p[i][0] + k, p[i][1] + m[i] * k, p[i + 1][0] - k, p[i + 1][1] - m[i + 1] * k, p[i + 1][0], p[i + 1][1]);
+    }
   }
 }
 
@@ -599,6 +627,14 @@ $("ranges").addEventListener("click", (e) => {
   loadCharts();
 });
 
+// 線のつなぎ方 (直線・なめらか) もブラウザに覚えさせる。選ぶのは設定画面
+const SMOOTH_KEY = "nas-temp.smooth";
+try { smooth = localStorage.getItem(SMOOTH_KEY) === "1"; } catch (e) { /* 直線のまま */ }
+function setSmooth(on) {
+  smooth = on;
+  try { localStorage.setItem(SMOOTH_KEY, on ? "1" : "0"); } catch (e) { /* 覚えられなくても表示は変える */ }
+}
+
 // ---- 設定画面 ----------------------------------------------------------------
 
 // 項目の種類 (kind) ごとに、入るグラフの名前と単位を決める。エラー数だけはディスクごとに分かれる
@@ -642,6 +678,7 @@ $("open-settings").addEventListener("click", async () => {
   $("settings-items").innerHTML = "";
   $("record-all").disabled = true;
   $("settings-save").disabled = true;
+  $(smooth ? "line-smooth" : "line-straight").checked = true;
   settingsBox.showModal();
   try {
     const { items, record_all: all, intervals } = await (await fetch("api/settings")).json();
@@ -699,6 +736,7 @@ settingsBox.querySelector("form").addEventListener("submit", async (e) => {
     const res = await fetch("api/settings", { method: "POST",
       headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     if (!res.ok) throw new Error((await res.json()).error);
+    setSmooth($("line-smooth").checked);
     settingsBox.close();
     resetCharts();
   } catch (err) {

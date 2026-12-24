@@ -8,7 +8,7 @@
 </head>
 <body>
 <header>
-  <h1>Synology 温度モニター <span id="version">v1.0.15</span> <span id="copyright">© 2026 karry(tkcob)</span></h1>
+  <h1>Synology 温度モニター <span id="version">v1.0.16</span> <span id="copyright">© 2026 karry(tkcob)</span></h1>
   <div id="meta" class="muted">読み込み中…</div>
   <div class="head-buttons">
     <button id="open-data" type="button" class="btn">データ管理</button>
@@ -71,6 +71,11 @@
 <dialog id="settings" aria-labelledby="settings-title">
   <form>
     <h2 id="settings-title">記録とグラフの設定</h2>
+    <fieldset class="line-style"><legend>グラフの線</legend>
+      <label><input type="radio" name="line" id="line-straight" checked>直線</label>
+      <label><input type="radio" name="line" id="line-smooth">なめらかな線</label>
+      <p class="muted note">この選択は、いま使っているブラウザだけに効きます。エラー数のグラフは階段状のままです。</p>
+    </fieldset>
     <label class="record-all"><input type="checkbox" id="record-all">
       <span><b>すべての項目を記録する</b><br><span class="muted" id="record-all-size"></span></span></label>
     <p class="muted" id="settings-help"></p>
