@@ -61,6 +61,9 @@
     <p><img src="done.png" width="600" alt="温度が表示された画面"></p></li>
 </ol>
 
+<h2>USB の外付け HDD も記録したいとき</h2>
+<p>USB でつないだ HDD は、ここまでの手順だけでは出ません。DSM にタスクを 1 つ登録すると加わります。手順は、写真付きの<a href="https://github.com/tkcob1985/nas-temp/blob/main/docs/USB_HDD.md">「USB HDD の温度を記録する」</a>を見てください。</p>
+
 <h2>うまくいかないとき</h2>
 <dl>
   <dt>「つながりませんでした」と出る</dt>

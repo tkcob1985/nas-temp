@@ -138,17 +138,18 @@ function renderHealth(d) {
   const rows = d.disks.map((k) => ({ name: `${k.id}（${k.type ?? ""}）`, life: k.remain_life, s: k.smart || {} }))
     .concat((d.smart_unmatched || []).map((s) => ({ name: s.device, life: null, s })));
   const bad = (v) => (v > 0 ? "bad" : "");
+  // data-label は、狭い画面で表を縦に組み替えたときの見出し (style.css)
   $("health").innerHTML = `
     <tr><th>ディスク</th><th>残り寿命</th><th>通電時間</th><th>代替処理済み</th><th>代替待ち</th><th>修正不能</th><th>CRC エラー</th></tr>` +
     rows.map(({ name, life, s }) => `
     <tr>
       <td>${esc(name)}</td>
-      <td>${life == null ? "対象外" : lifeBar(life)}</td>
-      <td>${s.power_on_hours == null ? "—" : `${num(s.power_on_hours)} 時間（${(s.power_on_hours / 8760).toFixed(1)}年）`}</td>
-      <td class="${bad(s.reallocated)}">${num(s.reallocated)}</td>
-      <td class="${bad(s.pending)}">${num(s.pending)}</td>
-      <td class="${bad(s.uncorrectable)}">${num(s.uncorrectable)}</td>
-      <td class="${bad(s.crc_errors)}">${num(s.crc_errors)}</td>
+      <td data-label="残り寿命">${life == null ? "対象外" : lifeBar(life)}</td>
+      <td data-label="通電時間">${s.power_on_hours == null ? "—" : `${num(s.power_on_hours)} 時間（${(s.power_on_hours / 8760).toFixed(1)}年）`}</td>
+      <td data-label="代替処理済み" class="${bad(s.reallocated)}">${num(s.reallocated)}</td>
+      <td data-label="代替待ち" class="${bad(s.pending)}">${num(s.pending)}</td>
+      <td data-label="修正不能" class="${bad(s.uncorrectable)}">${num(s.uncorrectable)}</td>
+      <td data-label="CRC エラー" class="${bad(s.crc_errors)}">${num(s.crc_errors)}</td>
     </tr>`).join("");
 }
 
@@ -219,6 +220,7 @@ class Chart {
     this.cv.addEventListener("click", (e) => this.hover(e));
     this.cv.addEventListener("mouseleave", () => { this.tip.hidden = true; this.draw(); });
     this.cv.addEventListener("wheel", (e) => this.wheel(e), { passive: false });
+    this.cv.addEventListener("pointerdown", (e) => this.swipe(e));
   }
 
   setEvery(sec) {
@@ -229,15 +231,48 @@ class Chart {
   // ホイール: 上で過去へ、下で新しい方へ動かす (横スクロールも可)。カーソルのあるグラフだけが動く
   wheel(e) {
     const hist = this.hist;
-    if (e.ctrlKey || !hist || hours === 0 || hist.first == null) return;
-    const span = hist.to - hist.from, oldest = hist.first + span;
-    if (oldest >= hist.now) return;  // 全部入りきっているときは、ふつうにページをスクロールする
+    if (e.ctrlKey || !this.canPan()) return;  // 全部入りきっているときは、ふつうにページをスクロールする
     e.preventDefault();
     const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;
     const px = d * (e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 100 : 1);
     if (!px) return;
-    const end = (this.end ?? hist.now) + px / (this.cv.clientWidth - PAD.l - PAD.r) * span;
-    this.moveTo(end >= hist.now ? null : Math.round(Math.max(end, oldest)));
+    this.panTo(this.end ?? hist.now, px);
+  }
+
+  // 指で横になぞると、グラフが指について動く (右へなぞると過去へ)。縦になぞったときはページのスクロールになる
+  swipe(e) {
+    if (e.pointerType === "mouse" || !e.isPrimary || !this.canPan()) return;
+    const start = this.end ?? this.hist.now;
+    let moving = false;
+    const move = (ev) => {
+      if (ev.pointerId !== e.pointerId) return;
+      const dx = ev.clientX - e.clientX;
+      if (!moving && Math.abs(dx) < 8) return;  // ただのタップでは動かさない
+      moving = true;
+      this.panTo(start, -dx);
+    };
+    const done = (ev) => {
+      if (ev.pointerId !== e.pointerId) return;
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", done);
+      window.removeEventListener("pointercancel", done);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", done);
+    window.addEventListener("pointercancel", done);
+  }
+
+  // 表示しきれていない過去の記録があるか
+  canPan() {
+    const h = this.hist;
+    return !!h && hours !== 0 && h.first != null && h.first + (h.to - h.from) < h.now;
+  }
+
+  // 表示の終わりを base から px (画面の幅) だけ動かす。記録の最初と現在を超えない
+  panTo(base, px) {
+    const { from, to, first, now } = this.hist, span = to - from;
+    const end = base + px / (this.cv.clientWidth - PAD.l - PAD.r) * span;
+    this.moveTo(end >= now ? null : Math.round(Math.max(end, first + span)));
   }
 
   moveTo(end) {
@@ -349,7 +384,7 @@ class Chart {
     const span = t1 - t0, D = 86400;
     const steps = [600, 1800, 3600, 3 * 3600, 6 * 3600, 12 * 3600, D, 2 * D, 7 * D, 14 * D,
                    30 * D, 91 * D, 182 * D, 365 * D, 730 * D, 1826 * D];
-    const xStep = steps.find((s) => span / s <= Math.max(3, (W - PAD.l) / 90)) || 3652 * D;
+    const xStep = steps.find((s) => span / s <= Math.max(3, (W - PAD.l) / (W < 420 ? 60 : 90))) || 3652 * D;
     ctx.textAlign = "center"; ctx.textBaseline = "top";
     for (const t of axisTicks(t0, t1, xStep)) ctx.fillText(axisLabel(t, xStep, span), x(t), H - PAD.b + 4);
 
@@ -403,7 +438,8 @@ class Chart {
     this.tip.innerHTML = `<div>${tipTime(ht, g.t1 - g.t0)}</div>` + hits.map(([n, p]) =>
       `<div style="--c:${colorOf(n)}"><i class="sw"></i>${esc(n)}: <b>${p ? this.fmt(p[1]) : "記録なし"}</b></div>`).join("");
     this.tip.hidden = false;
-    const left = mx + 14 + this.tip.offsetWidth > rect.width ? mx - this.tip.offsetWidth - 14 : mx + 14;
+    const room = rect.width - this.tip.offsetWidth;  // 狭い画面でも、吹き出しがグラフからはみ出さないようにする
+    const left = Math.max(0, mx + 14 > room ? Math.min(room, mx - this.tip.offsetWidth - 14) : mx + 14);
     this.tip.style.left = `${left}px`; this.tip.style.top = "10px";
   }
 }
@@ -452,6 +488,7 @@ async function loadSmartCharts() {
 
 // ---- グラフの並べ替え --------------------------------------------------------
 // 見出しをつかんで動かす。グラフの上はカーソルとホイールの操作に使うので、つかめるのは見出しだけ。
+// 指では、ページを動かそうとして並べ替えてしまわないよう、見出しの左の点々 (grip) だけでつかむ。
 // 要素は動かさず CSS の order だけを変え、並び順はブラウザに覚えさせる
 const ORDER_KEY = "nas-temp.order";
 const chartEls = () => [...$("charts").children];
@@ -489,6 +526,7 @@ function dragGhost(el, e) {
 $("charts").addEventListener("pointerdown", (e) => {
   const head = e.target.closest("h3");
   if (!head || e.button !== 0 || e.target.closest("button")) return;
+  if (e.pointerType === "touch" && !e.target.closest(".grip")) return;
   const el = head.closest(".chart"), id = el.dataset.id, before = chartOrder;
   let moving = false, ghost;
   const move = (ev) => {

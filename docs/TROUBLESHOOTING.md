@@ -22,6 +22,11 @@
   （例：Seagate の ST8000VN004 は `Retired_Sectors_Count`、`Pending-Sparing_Count` など）。
 - **解決**：`app/collector.py` の `SMART_KEYS` に、そのディスクの項目名を足します。
 
+### USB HDD が出ない
+
+- **原因**：Synology の SNMP は、USB HDD の情報を返しません。
+- **解決**：[USB_HDD.md](USB_HDD.md) の手順で、DSM のタスクを 1 つ登録します。
+
 ### CPU 温度が出ない
 
 - SNMP に CPU 温度の項目がないので、Linux のセンサー（`coretemp`）を直接読んでいます。

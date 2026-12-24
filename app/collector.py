@@ -1,5 +1,6 @@
 """Synology NAS から SNMP で温度・ディスクの健康状態・CPU 使用率を取得する."""
 
+import os
 import re
 import time
 from pathlib import Path
@@ -94,6 +95,60 @@ def _smart(client: SnmpClient) -> list:
     return out
 
 
+USB_MAX_AGE_SEC = 900  # これより古い書き出しは使わない (タスクが止まっているのに、同じ値を記録し続けないため)
+_usb_known: dict = {}  # デバイス名 -> 最後に読めた内容. 休止中は型番も読めないので、それまでの分を使う
+
+
+def usb_disks() -> list:
+    """USB HDD の温度と SMART. Synology の SNMP には出ないので、DSM のタスク (tools/usb-disks.sh) が書き出したものを読む.
+
+    ファイルがない・古い・USB HDD がつながっていないときは空. 休止中の HDD は温度だけ None にする.
+    """
+    default = Path(__file__).parent.parent / "data" / "nas-temp.db"
+    path = Path(os.environ.get("DB_PATH") or default).with_name("usb-disks.txt")
+    try:
+        if time.time() - path.stat().st_mtime > USB_MAX_AGE_SEC:
+            return []
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    out, seen = [], {}
+    for block in re.split(r"^@@ ", text, flags=re.M)[1:]:
+        dev = block.split("\n", 1)[0].strip()
+        disk = _usb_parse(dev, block)
+        if disk:
+            _usb_known[dev] = disk
+        elif re.search(r"\b(STANDBY|SLEEP)\b", block) and dev in _usb_known:
+            disk = {**_usb_known[dev], "temperature": None, "status": "休止中"}
+        else:
+            continue  # USB メモリなど、SMART を読めないもの
+        # DSM の「USB Disk 2」の番号や sdq などの名前は挿し直すと変わるので、変わらない型番で呼ぶ
+        name = "USB " + disk["model"].split("-")[0]
+        seen[name] = seen.get(name, 0) + 1
+        out.append({"id": name if seen[name] == 1 else f"{name} ({seen[name]})", **disk})
+    return out
+
+
+def _usb_parse(dev: str, text: str) -> dict | None:
+    """smartctl の出力 1 台分. 型番か SMART の表がなければ None."""
+    model = re.search(r"^Device Model:\s*(.+)", text, re.M)
+    attrs = {m[1]: int(m[2]) for m in re.finditer(
+        r"^\s*\d+\s+(\S+)\s+0x[0-9a-f]+(?:\s+\S+){6}\s+(\d+)", text, re.M)}
+    if not model or not attrs:
+        return None
+    temp = attrs.get("Temperature_Celsius", attrs.get("Airflow_Temperature_Cel"))
+    smart = {key: next((attrs[n] for n in names if n in attrs), None) for key, names in SMART_KEYS.items()}
+    health = re.search(r"overall-health.*:\s*(\w+)", text)
+    return {
+        "model": model[1].strip(),
+        "type": "HDD" if re.search(r"^Rotation Rate:\s*\d+ rpm", text, re.M) else "SSD",
+        "status": "不明" if not health else "正常" if health[1] == "PASSED" else "異常",
+        "temperature": temp if temp is not None and 0 < temp < 120 else None,
+        "remain_life": None,
+        "smart": {"device": dev, **smart},
+    }
+
+
 def _volumes(client: SnmpClient) -> list:
     """ボリュームごとの使用率. ストレージプールの行は、ボリュームに割り当て済みの量なので使わない."""
     out = []
@@ -160,9 +215,14 @@ def collect(client: SnmpClient) -> dict:
             pass  # SMART が取れなくても温度の取得は続ける
     smart = _smart_cache["data"]
     # ディスクと SMART のデバイスが同じ数なら順番どおりに対応づける
-    if len(smart) == len(disks):
+    matched = len(smart) == len(disks)
+    if matched:
         for d, sm in zip(disks, smart):
             d["smart"] = sm
+    try:
+        disks += usb_disks()
+    except Exception:
+        pass  # USB HDD が読めなくても、ほかの取得は続ける
 
     try:
         volumes = _volumes(client)
@@ -192,5 +252,5 @@ def collect(client: SnmpClient) -> dict:
         "cpu_temperatures": cpu_temps,
         "system_temperature": s.get(OID_TEMPERATURE),  # CPU 温度が読めない NAS での代わり
         "disks": disks,
-        "smart_unmatched": [] if len(smart) == len(disks) else smart,
+        "smart_unmatched": [] if matched else smart,
     }
