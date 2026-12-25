@@ -2,18 +2,29 @@
 
 Synology NAS の温度を SNMP で定期取得して SQLite に保存し、ブラウザで現在値と履歴グラフを表示します。
 Python 標準ライブラリだけで動きます（追加パッケージ不要）。
+**エアコンの室温・外気温・運転の入切も記録できます**（富士通ゼネラル ノクリアなどの ECHONET Lite 対応機種と、三菱重工の Smart M-Air 対応機種）。
 
 Synology（DiskStation / DSM 7）の **CPU 温度・HDD / SSD の温度・SSD の残り寿命・S.M.A.R.T. のエラー数・CPU 使用率・通信量** を
 自動で記録し、グラフで見える化する監視ツールです。Docker（Container Manager）で NAS の中だけで動き、Grafana や Prometheus、Zabbix は要りません。
 
 <a href="docs/images/monitor.png"><img src="docs/images/monitor.png" width="420" alt="Synology 温度モニターの画面（架空のデータによる見本）"></a>
 
+**エアコン監視の画面** — 室温・設定温度・外気温のグラフです。背景に色が付いているところが運転中です。
+
+<a href="docs/images/aircon.png"><img src="docs/images/aircon.png" width="420" alt="エアコンの室温・設定温度・外気温と運転の記録（架空のデータによる見本）"></a>
+
+エアコンの記録は、使う人だけが設定でオンにします（→ [エアコンの温度と運転も記録する](#エアコンの温度と運転も記録する)）。
+
 <details>
-<summary>ほかの画面を見る（1 年分の表示、設定画面）</summary>
+<summary>ほかの画面を見る（1 年分の表示、エアコンの室温を重ねた表示、設定画面）</summary>
 
 1 年分の表示です。季節による温度の変化や、SSD の寿命が減っていく様子が分かります。
 
 <a href="docs/images/monitor-year.png"><img src="docs/images/monitor-year.png" width="420" alt="1 年分のグラフ"></a>
+
+NAS の温度グラフに、エアコンの室温と暖房中の時間を重ねた表示です。
+
+<a href="docs/images/aircon-overlay.png"><img src="docs/images/aircon-overlay.png" width="420" alt="NAS の温度グラフにエアコンの室温と運転を重ねた画面"></a>
 
 記録する項目と間隔を選ぶ画面です。
 
@@ -27,8 +38,10 @@ Synology（DiskStation / DSM 7）の **CPU 温度・HDD / SSD の温度・SSD �
 
 **English:** A lightweight, self-hosted temperature monitor for Synology NAS (DSM 7.2, Container Manager / Docker).
 It logs CPU, HDD and SSD temperature, SSD remaining life, S.M.A.R.T. errors, CPU usage and network traffic over SNMP,
-stores the history in SQLite and shows it as web charts. No Grafana, Prometheus or extra Python packages needed. The UI is in Japanese.
-Tested only on DS718+ and DS220+.
+stores the history in SQLite and shows it as web charts. It can also log air conditioners on the same network
+(room / outdoor / set temperature and on/off, read-only): ECHONET Lite models such as Fujitsu General nocria, and
+Mitsubishi Heavy Industries models with the Smart M-Air app (WF-RAC). No Grafana, Prometheus or extra Python packages needed. The UI is in Japanese.
+Tested only on DS718+ and DS220+, with the air conditioners AS-Z565S2W and SRK2824S-W.
 
 うまく動かないときは [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) を見てください。
 バージョンごとの変更点は [CHANGELOG.md](CHANGELOG.md) にあります（今の版は画面の見出しの横に出ます）。
@@ -51,6 +64,7 @@ Tested only on DS718+ and DS220+.
 - ディスクの健康状態（SMART）: 通電時間、代替処理済み、代替待ち、修正不能、CRC エラー（10 分ごとに取得）
 - USB HDD の温度と健康状態（最初は出ません。DSM のタスクを 1 つ登録すると加わります → 写真付きの手順 [docs/USB_HDD.md](docs/USB_HDD.md)）
 - システム／電源／ファンの状態、稼働時間（画面表示のみ）
+- エアコンの室温・設定温度・外気温・運転（最初はオフ。対応機種だけ → [使い方](#エアコンの温度と運転も記録する)）
 
 ### 記録する項目を選ぶ
 
@@ -83,6 +97,25 @@ DS220+（12 項目を 5 分ごとに記録）では、1 年に約 84 MB です�
 変えた間隔は次の取得（1 分以内）から使います。それまでの記録はそのまま残ります。
 平均は間隔の終わりに保存するので、間隔を長くすると新しい値がグラフに出るまで時間がかかります。
 集めている途中で NAS やコンテナを再起動すると、その区間のそれまでの分は記録されません。
+
+### エアコンの温度と運転も記録する
+
+同じネットワークにあるエアコンの室温・設定温度・外気温・運転（入切とモード）も記録できます。最初はオフです。
+エアコンからは読み取るだけで、運転は変えません。
+
+| 種類 | 使えることを確かめた機種 | 注意 |
+|---|---|---|
+| ECHONET Lite 対応 | 富士通ゼネラル ノクリア AS-Z565S2W | ほかの対応機種でも使える可能性がありますが、確かめていません。外気温は、停止中は正しく取れないことがあります |
+| 三菱重工（Smart M-Air 対応） | 三菱重工 SRK2824S-W | メーカーが公開した方法ではないため、更新で読めなくなることがあります。外気温は運転中だけ記録します |
+
+1. 「設定」→「エアコンの設定を開く」で「エアコンの情報も記録する」にチェックを入れます。
+2. 「エアコンを探す」で見つかったものを登録欄に入れるか、IP アドレスを入れて追加し、保存します（8 台まで）。
+3. 画面の上に「NAS監視」「エアコン監視」のボタンが出ます。
+
+- グラフの背景は、運転中が薄い色、停止中が無色、データがない時間が灰色の斜線です。
+- 「設定」の「温度」の欄で、エアコンの室温・外気温・運転中の時間を、NAS の温度グラフに重ねられます。
+- エアコンの IP アドレスは、ルーターの自動割り当て（DHCP）で変わることがあります。「見つからないときは自動で探し直す」をオンにしておくと、
+  5 分続けて読めないときに同じネットワークを探し、登録したエアコンだと確かめてから切り替えます。
 
 ### 記録を書き出す・読み込む・削除する
 
@@ -216,6 +249,8 @@ python app\server.py
 app/snmp.py        SNMP v2c クライアント（標準ライブラリのみ）
 app/collector.py   Synology MIB から温度・状態を取得
 app/server.py      定期収集・SQLite 保存・Web サーバー
+app/air.py         エアコンの読み取りと検索（ECHONET Lite）
+app/wfrac.py       三菱重工のエアコンの読み取り（pywfrac を参考にした。ライセンスはファイルの最後）
 app/static/        画面（HTML/CSS/JS、外部ライブラリなし）
 docs/install/      写真入りの手順書
 tools/make_zip.py  配布用の ZIP と手順書を作る

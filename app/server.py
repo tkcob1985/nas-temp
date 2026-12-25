@@ -13,11 +13,13 @@ import threading
 import time
 import zipfile
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import air
 from collector import collect, cpu_temperatures
 from snmp import SnmpClient, SnmpError
 
@@ -73,12 +75,16 @@ def init_db():
 
 # 温度(℃) / CPU・メモリ使用率(%) / 通信量(KB/秒) / ボリューム使用率(%) / SSD 残り寿命(%) / ディスクのエラー数(件) と、
 # それぞれの保存間隔の既定値 (設定画面で変えたものは record_sec() で読む)
+# air: エアコンの温度(℃) / airrun: エアコンが運転していた時間の割合(%)
 RECORD_SEC = {"temp": TEMP_RECORD_SEC, "cpu": TEMP_RECORD_SEC, "net": TEMP_RECORD_SEC,
+              "air": TEMP_RECORD_SEC, "airrun": TEMP_RECORD_SEC,
               "volume": LIFE_RECORD_SEC, "life": LIFE_RECORD_SEC, "smart": LIFE_RECORD_SEC}
 KINDS = tuple(RECORD_SEC)
+AIR_KINDS = ("air", "airrun")  # 記録の間隔は 2 つとも同じにする
 # 設定画面で選べる保存間隔 (秒). ここにない寿命は、めったに変わらない値なので固定
 MINUTES, HOURS = (60, 300, 600, 1800, 3600), (3600, 21600, 43200, 86400)
-INTERVAL_CHOICES = {"temp": MINUTES, "cpu": MINUTES, "net": MINUTES, "volume": HOURS, "smart": HOURS}
+INTERVAL_CHOICES = {"temp": MINUTES, "cpu": MINUTES, "net": MINUTES,
+                    "air": MINUTES, "airrun": MINUTES, "volume": HOURS, "smart": HOURS}
 DAILY = ("volume", "life", "smart")  # 区間で最初に取れた値を 1 つだけ保存する種類
 # グラフ用にまとめるとき: エラー数は増えた瞬間を見逃さないよう最大値、それ以外は平均
 AGG = {"smart": "MAX"}
@@ -184,6 +190,10 @@ def record_all() -> bool:
 
 def is_selected(kind: str, sensor: str) -> bool:
     """設定画面で選ばれているか (グラフに出すか. record_all でなければ記録するかも決める)."""
+    if kind in AIR_KINDS:
+        # 項目名は「1 室温」の形 (先頭はエアコンの番号)
+        unit, _, item = sensor.partition(" ")
+        return any(str(u["id"]) == unit and ("運転" if kind == "airrun" else item) in u["items"] for u in air_conf["units"])
     with choices_lock:
         chosen = choices.get(f"{kind}:{sensor}")
     if chosen is not None:
@@ -208,23 +218,22 @@ class Recorder:
     区間の長さは設定画面で変えられる. 変えたときは、そこまでの分を元の区間として保存して区切る.
     """
 
-    AVERAGED = ("temp", "cpu", "net")
-
-    def __init__(self):
+    def __init__(self, averaged=("temp", "cpu", "net"), daily=DAILY):
+        self.averaged = averaged
         self.bucket: dict = {}   # kind -> いま集めている区間 (長さ, 番号)
         self.start: dict = {}    # kind -> いま集めている区間を保存するときの時刻
         self.values: dict = {}   # (kind, sensor) -> [値...]
         self.saved: dict = {}    # DAILY の種類の (kind, sensor) -> 最後に保存した区間の開始時刻
         now = int(time.time())
         with db_connect() as con:  # 再起動しても同じ区間に二重に保存しない
-            for kind in DAILY:
+            for kind in daily:
                 for sensor, last in con.execute(
                         "SELECT sensor, MAX(ts) FROM readings WHERE kind = ? GROUP BY sensor", (kind,)):
                     self.saved[(kind, sensor)] = min(last, now)
 
-    def add(self, ts: int, data: dict):
+    def add(self, ts: int, items: list):
         rows, saved_now = [], {}
-        for kind in self.AVERAGED:
+        for kind in self.averaged:
             sec = record_sec(kind)
             old, new = self.bucket.get(kind), (sec, ts // sec)
             if old == new:
@@ -235,7 +244,7 @@ class Recorder:
                 if old[0] != sec:  # 間隔を変えた直後の区間は途中から始まる (前の記録と時刻が重ならないようにする)
                     start = max(start, ts // 60 * 60, self.start[kind] + 1)
             self.bucket[kind], self.start[kind] = new, start
-        for kind, sensor, value in samples(data):
+        for kind, sensor, value in items:
             if kind in DAILY:
                 start = ts - ts % record_sec(kind)
                 if start > self.saved.get((kind, sensor), -1):
@@ -253,7 +262,9 @@ class Recorder:
         rows = []
         for (k, sensor), vals in list(self.values.items()):
             if k == kind and vals:
-                rows.append((t, sensor, round(sum(vals) / len(vals), 1), kind))
+                mean = round(sum(vals) / len(vals), 1)
+                if mean or k != "airrun" or sensor.endswith(" 運転"):  # 使わなかった運転モードは保存しない
+                    rows.append((t, sensor, mean, kind))
                 del self.values[(k, sensor)]
         return rows
 
@@ -304,7 +315,7 @@ def collector_loop():
         ts = int(started)
         try:
             data = collect(client)
-            recorder.add(ts, data)
+            recorder.add(ts, samples(data))
             with state_lock:
                 state.update(ts=ts, data=data, error=None, last_success=ts)
             log.info("取得: CPU %s℃ / システム %s℃ / ディスク %s", data["cpu_temperature"], data["system_temperature"],
@@ -317,6 +328,195 @@ def collector_loop():
             purge_old()
             last_purge = started
         collect_now.wait(max(1.0, INTERVAL_SEC - (time.time() - started)))
+
+
+# ---- エアコン (設定画面で有効にしたときだけ) ----
+# NAS の温度の記録を遅らせたり止めたりしないよう、別のスレッドで読む.
+# units: [{id, name, type, address, items, model, key}]. id は記録の項目名に使う番号で、名前やアドレスを変えても変わらない.
+# search: 続けて読めないときに、アドレスが変わったとみて家の中を探し直すか. ids: 外したエアコンをまた登録したときに同じ番号に戻すための控え. overlay: NAS の温度のグラフに重ねる項目
+AIR_DEFAULT = {"enabled": False, "search": True, "units": [], "overlay": [], "ids": {}}
+AIR_MAX_UNITS = 8
+AIR_SEARCH_AFTER, AIR_SEARCH_EVERY = 300, 3600  # 読めなくなって 5 分で探し、見つからなければ 1 時間ごとに探す
+air_conf: dict = dict(AIR_DEFAULT)  # 変えるときは中身を書き換えず、丸ごと差し替える
+air_state: dict = {}  # id -> {"ts", "values", "error", "last_success"}
+air_now = threading.Event()  # 設定が変わったので、待たずに読み直させる合図
+air_save_lock = threading.Lock()
+air_find_lock = threading.Lock()
+
+
+def load_air():
+    global air_conf
+    with db_connect() as con:
+        row = con.execute("SELECT value FROM settings WHERE key = 'air'").fetchone()
+    air_conf = {**AIR_DEFAULT, **(json.loads(row[0]) if row else {})}
+
+
+def save_air(conf: dict):
+    global air_conf
+    with write_lock, db_connect() as con:
+        con.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('air', ?)",
+                    (json.dumps(conf, ensure_ascii=False),))
+    air_conf = conf
+    air_now.set()
+
+
+def air_samples(unit_id: int, values: dict) -> list:
+    out = [("air", f"{unit_id} {name}", values[name]) for name in ("室温", "設定温度", "外気温") if values.get(name) is not None]
+    if values.get("on") is not None:
+        # 0 か 100 で集めて平均すると、その間に運転していた時間の割合になる
+        out.append(("airrun", f"{unit_id} 運転", 100 if values["on"] else 0))
+        out += [("airrun", f"{unit_id} {m}", 100 if values["on"] and values["mode"] == m else 0)
+                for m in (*air.MODES.values(), "その他")]
+    return out
+
+
+def read_unit(u: dict):
+    """1 台を読んで画面用の状態に入れ、記録する値を返す. 失敗しても、ほかのエアコンには影響しない."""
+    ts = int(time.time())
+    try:
+        values = air.read_air(u["type"], u["address"], u["items"], u["key"])
+        if values.pop("key") != u["key"]:
+            raise air.AirError(f"設定したときと違う機器です（{values['model'] or '型番なし'}）。アドレスを確かめてください")
+    except Exception as e:
+        log.warning("エアコン「%s」の取得失敗: %s", u["name"], e)
+        with state_lock:
+            old = air_state.get(u["id"], {})
+            new = {"values": old.get("values"), "last_success": old.get("last_success"), "ts": ts, "error": str(e),
+                   "since": old.get("since") or ts, "searched": old.get("searched"), "note": old.get("note")}
+            air_state[u["id"]] = new
+        if air_conf["search"] and ts - new["since"] >= AIR_SEARCH_AFTER and ts - (new["searched"] or 0) >= AIR_SEARCH_EVERY:
+            note = search_unit(u)
+            with state_lock:
+                new.update(searched=ts, note=note)
+        return []
+    values["model"] = values["model"] or u["model"]
+    with state_lock:
+        air_state[u["id"]] = {"values": values, "last_success": ts, "ts": ts, "error": None}
+    return air_samples(u["id"], values)
+
+
+def search_unit(u: dict) -> str:
+    """読めなくなったエアコンを探し、1 台だけ見つかったら新しいアドレスに切り替える. 画面に出す結果を返す."""
+    with state_lock:  # 読めているほかのエアコンには聞かない
+        fine = [v["address"] for v in air_conf["units"] if v["id"] != u["id"] and air_state.get(v["id"], {}).get("error", 1) is None]
+    log.info("エアコン「%s」を探します", u["name"])
+    try:
+        found = air.find_air(u["type"], u["address"], u["key"], fine)
+    except Exception as e:
+        log.warning("エアコン「%s」を探せません: %s", u["name"], e)
+        return f"探し直せませんでした（{e}）"
+    when = datetime.now().strftime("%H:%M")
+    if u["address"] in found:
+        return f"{when} に探したところ、同じアドレスで見つかりました"
+    if not found:
+        return f"{when} に探しましたが、見つかりませんでした。1 時間ごとに探します"
+    if len(found) > 1:
+        return f"同じ型番のエアコンが {'、'.join(found)} に見つかりました。設定でアドレスを選んでください"
+    with air_save_lock:
+        units = air_conf["units"]
+        if u not in units or any(v["address"] == found[0] for v in units if v["id"] != u["id"]):  # 探している間に設定が変わった
+            return "探している間に設定が変わりました"
+        moved = {"from": u["address"], "ts": int(time.time())}
+        save_air({**air_conf, "units": [{**v, "address": found[0], "moved": moved} if v["id"] == u["id"] else v for v in units]})
+    log.info("エアコン「%s」のアドレスを %s から %s に切り替えました", u["name"], u["address"], found[0])
+    return f"{found[0]} に見つかったので切り替えました"
+
+
+def air_loop():
+    recorder = None
+    with ThreadPoolExecutor(AIR_MAX_UNITS) as pool:  # 返事のない 1 台が、ほかを待たせないようにする
+        while True:
+            air_now.clear()
+            conf, started = air_conf, time.time()
+            units = conf["units"] if conf["enabled"] else []
+            with state_lock:
+                for gone in set(air_state) - {u["id"] for u in units}:
+                    del air_state[gone]
+            if not units:
+                recorder = None
+                air_now.wait()
+                continue
+            try:
+                recorder = recorder or Recorder(AIR_KINDS, ())
+                items = [i for found in pool.map(read_unit, units) for i in found]
+                recorder.add(int(started), items)
+            except Exception as e:  # 失敗しても続ける
+                log.warning("エアコンの記録に失敗: %s", e)
+            air_now.wait(max(1.0, INTERVAL_SEC - (time.time() - started)))
+
+
+def air_info() -> dict:
+    conf = air_conf
+    with state_lock:
+        now = dict(air_state)
+    empty = {"ts": None, "values": None, "error": None, "last_success": None, "note": None}
+    # key (機器の番号) は画面に出す必要がないので返さない
+    return {"enabled": conf["enabled"], "search": conf["search"], "overlay": conf["overlay"], "choices": list(air.ITEMS), "max_units": AIR_MAX_UNITS,
+            "units": [{**{k: v for k, v in u.items() if k != "key"}, **now.get(u["id"], empty)} for u in conf["units"]],
+            "types": [{"id": k, **{n: t[n] for n in ("label", "verified", "note")}} for k, t in air.TYPES.items()],
+            "interval": {"sec": record_sec("air"), "options": interval_options("air")}}
+
+
+def overlay_choices(units: list) -> list:
+    """NAS の温度のグラフに重ねられる項目."""
+    return [f"{u['id']} {i}" for u in units for i in u["items"] if i in ("室温", "外気温", "運転")]
+
+
+def update_air(new: dict) -> str | None:
+    """エアコンの設定を確かめて保存する. 新しくつなぐものは、実際に読めたときだけ保存する. 問題があれば理由を返す."""
+    with air_save_lock:
+        old = air_conf
+        if new.get("enabled") is False:  # 止めるだけ. 登録したエアコンは覚えておく
+            save_air({**old, "enabled": False})
+            log.info("エアコンの記録を止めました")
+            return None
+        units, sec = new.get("units"), new.get("interval")
+        if new.get("enabled") is not True or type(new.get("search")) is not bool or type(sec) is not int or sec not in interval_options("air") \
+                or not isinstance(units, list) or len(units) > AIR_MAX_UNITS:
+            return "エアコンの設定の内容が不正です"
+        if not units:
+            return "エアコンを 1 台以上追加してください"
+        for n, u in enumerate(units, 1):
+            if not isinstance(u, dict) or not isinstance(u.get("name"), str) or u.get("type") not in air.TYPES \
+                    or not isinstance(u.get("address"), str) or not isinstance(u.get("items"), list) \
+                    or not all(isinstance(i, str) and i in air.ITEMS for i in u["items"]) or type(u.get("id")) not in (int, type(None)):
+                return "エアコンの設定の内容が不正です"
+            if not 0 < len(u["name"].strip()) <= 20:
+                return f"{n} 台目の名前を 20 文字までで入れてください"
+            if not air.valid_address(u["address"]):
+                return f"「{u['name']}」の IP アドレスは 192.168.1.20 のような形で入れてください"
+            if not u["items"]:
+                return f"「{u['name']}」の取得する項目を 1 つ以上選んでください"
+        for what, key in (("名前", "name"), ("IP アドレス", "address")):
+            if len({u[key].strip() for u in units}) < len(units):
+                return f"同じ{what}のエアコンがあります"
+        before, ids, out = {u["id"]: u for u in old["units"]}, dict(old["ids"]), []
+        for u in units:
+            prev = before.get(u["id"])
+            if prev and (prev["type"], prev["address"]) == (u["type"], u["address"]):
+                model, key, moved = prev["model"], prev["key"], prev.get("moved")
+            else:
+                try:
+                    r = air.read_air(u["type"], u["address"], ())
+                except air.AirError as e:
+                    return f"「{u['name']}」: {e}"
+                model, key, moved = r["model"], r["key"], None
+            out.append({"id": prev["id"] if prev and (prev["type"], prev["key"]) == (u["type"], key) else None,
+                        "name": u["name"].strip(), "type": u["type"], "address": u["address"],
+                        "items": [i for i in air.ITEMS if i in u["items"]], "model": model, "key": key, "moved": moved})
+        # 別の機器の記録とまざらないよう、新しい機器には使ったことのない番号を付ける
+        used = {u["id"] for u in out}
+        for u in out:
+            known = f"{u['type']}:{u['key']}"
+            if u["id"] is None:
+                u["id"] = ids[known] if known in ids and ids[known] not in used else max([0, *ids.values(), *before]) + 1
+                used.add(u["id"])
+            ids[known] = u["id"]
+        save_intervals({k: sec for k in AIR_KINDS})
+        overlay = [s for s in old["overlay"] if s in overlay_choices(out)]
+        save_air({"enabled": True, "search": new["search"], "units": out, "overlay": overlay, "ids": ids})
+        log.info("エアコンの設定を変更: %s", " / ".join(f"{u['name']} ({', '.join(u['items'])})" for u in out))
+        return None
 
 
 def history(hours: float, kind: str = "temp", to: int | None = None) -> dict:
@@ -337,6 +537,12 @@ def history(hours: float, kind: str = "temp", to: int | None = None) -> dict:
             f"SELECT sensor, (ts / ?) * ? AS t, ROUND({agg}(value), 1) FROM readings"
             " WHERE ts >= ? AND ts <= ? AND kind = ? GROUP BY sensor, t ORDER BY sensor, t",
             (bucket, bucket, since, until, kind)).fetchall()
+        # エアコンで、この期間より前にも記録がある項目. 期間の初めから途切れているのか、
+        # まだ記録を始めていなかったのかを、画面で見分けるのに使う. 記録が何年分あっても遅くならないよう、
+        # 直前の 1 日と、記録を始めてからの 1 日だけを見る
+        earlier = sorted({s for a, b in ((since - 86400, since), (first or 0, min((first or 0) + 86400, since)))
+                          for s, in con.execute("SELECT DISTINCT sensor FROM readings WHERE kind = ? AND ts >= ? AND ts < ?",
+                                                (kind, a, b))}) if kind in AIR_KINDS else []
     series: dict = {}
     # 選ばれていない項目は、記録があってもグラフには出さない
     show = {sensor: is_selected(kind, sensor) for sensor in {r[0] for r in rows}}
@@ -347,9 +553,9 @@ def history(hours: float, kind: str = "temp", to: int | None = None) -> dict:
     # recorded: この種類で選ばれている項目があるか (1 つもなければ画面はグラフごと隠す)
     with state_lock:
         data = state["data"]
-    recorded = data is None or any(k == kind and is_selected(k, s) for k, s, _ in catalog(data))
+    recorded = air_conf["enabled"] if kind in AIR_KINDS else data is None or any(k == kind and is_selected(k, s) for k, s, _ in catalog(data))
     # first (最も古い記録) と now は、画面で過去にさかのぼれる範囲を決めるのに使う
-    return {"from": since, "to": until, "first": first, "now": now, "bucket_sec": bucket, "series": series,
+    return {"from": since, "to": until, "first": first, "now": now, "bucket_sec": bucket, "series": series, "earlier": earlier,
             "recorded": recorded, "interval_sec": record_sec(kind),
             # これより空いていたら、記録が途切れているとみなす
             "gap_sec": max(bucket, *used) * 3}
@@ -400,6 +606,7 @@ def delete_years(years: list) -> int:
 
 
 EXPORT_NAMES = {"temp": ("温度", "℃"), "cpu": ("使用率", "%"), "net": ("通信量", "KB/秒"),
+                "air": ("エアコン", "℃"), "airrun": ("エアコン運転", "%"),
                 "volume": ("ボリューム使用率", "%"), "life": ("SSD 残り寿命", "%"), "smart": ("エラー数", "件")}
 
 
@@ -559,6 +766,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json(history(hours, kind, to))
         if url.path == "/api/settings":
             return self._json(settings())
+        if url.path == "/api/air":
+            return self._json(air_info())
         if url.path == "/api/data":
             return self._json(data_summary())
         if url.path == "/api/data/export":
@@ -610,7 +819,7 @@ class Handler(SimpleHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/api/data/import":
             return self._import()
-        if path not in ("/api/settings", "/api/data/delete", "/api/community"):
+        if path not in ("/api/settings", "/api/data/delete", "/api/community", "/api/air", "/api/air/test", "/api/air/find"):
             return self._json({"error": "見つかりません"}, 404)
         # JSON 以外を断ることで、よそのサイトのフォームなどから勝手に送られるのを防ぐ
         if self.headers.get_content_type() != "application/json":
@@ -620,6 +829,32 @@ class Handler(SimpleHTTPRequestHandler):
             new = json.loads(self.rfile.read(size)) if 0 < size <= 65536 else None
         except ValueError:
             new = None
+        if path == "/api/air/find":
+            if not air_find_lock.acquire(blocking=False):
+                return self._json({"error": "いま探しているところです。少し待ってください"}, 409)
+            try:
+                with state_lock:
+                    lans = [n["ip"] for n in (state["data"] or {}).get("network", []) if n.get("ip")]
+                return self._json({"found": air.list_air(lans)})
+            except air.AirError as e:
+                return self._json({"error": str(e)}, 400)
+            finally:
+                air_find_lock.release()
+        if path == "/api/air/test":
+            address, kind = (new.get("address"), new.get("type")) if isinstance(new, dict) else (None, None)
+            if kind not in air.TYPES:
+                return self._json({"error": "エアコンの種類が不正です"}, 400)
+            if not isinstance(address, str) or not air.valid_address(address):
+                return self._json({"error": "アドレスは 192.168.1.20 のような形で入れてください"}, 400)
+            try:
+                values = air.read_air(kind, address)
+                del values["key"]
+                return self._json(values)
+            except air.AirError as e:
+                return self._json({"error": str(e)}, 400)
+        if path == "/api/air":
+            error = update_air(new) if isinstance(new, dict) else "設定の内容が不正です"
+            return self._json({"error": error}, 400) if error else self._json(air_info())
         if path == "/api/community":
             name = new.get("community") if isinstance(new, dict) else None
             if not isinstance(name, str) or not 0 < len(name) <= 64 or not name.isascii() or not name.isprintable():
@@ -636,10 +871,17 @@ class Handler(SimpleHTTPRequestHandler):
             return self._json({**data_summary(), "deleted": deleted})
         known = {i["id"] for i in settings()["items"]} | {"record_all"}
         every = new.pop("intervals", {}) if isinstance(new, dict) else None
+        overlay = new.pop("air_overlay", None) if isinstance(new, dict) else None
         if not isinstance(new, dict) or not all(k in known and isinstance(v, bool) for k, v in new.items()) \
                 or not isinstance(every, dict) \
                 or not all(k in KINDS and type(v) is int and v in interval_options(k) for k, v in every.items()):
             return self._json({"error": "設定の内容が不正です"}, 400)
+        if overlay is not None:
+            with air_save_lock:
+                can = overlay_choices(air_conf["units"])
+                if not isinstance(overlay, list) or not all(s in can for s in overlay):
+                    return self._json({"error": "重ねるエアコンの項目が不正です"}, 400)
+                save_air({**air_conf, "overlay": [s for s in can if s in overlay]})
         save_choices(new)
         save_intervals(every)
         log.info("設定を変更: すべて記録 %s / 選択 %s / 間隔(秒) %s", "オン" if record_all() else "オフ",
@@ -653,10 +895,12 @@ def main():
     load_choices()
     load_intervals()
     load_community()
+    load_air()
     log.info("対象 %s:%d / 取得 %d 秒ごと / 保存(秒): %s / 保存期間 %s / DB %s",
              SNMP_HOST, SNMP_PORT, INTERVAL_SEC, ", ".join(f"{k}={record_sec(k)}" for k in KINDS),
              f"{RETENTION_DAYS} 日" if RETENTION_DAYS > 0 else "無期限", DB_PATH)
     threading.Thread(target=collector_loop, daemon=True).start()
+    threading.Thread(target=air_loop, daemon=True).start()
     log.info("Web 画面: http://0.0.0.0:%d/", HTTP_PORT)
     ThreadingHTTPServer(("0.0.0.0", HTTP_PORT), Handler).serve_forever()
 

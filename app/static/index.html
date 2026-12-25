@@ -8,8 +8,12 @@
 </head>
 <body>
 <header>
-  <h1>Synology 温度モニター <span id="version">v1.0.16</span> <span id="copyright">© 2026 karry(tkcob)</span></h1>
+  <h1>Synology 温度モニター <span id="version">v1.0.17</span> <span id="copyright">© 2026 karry(tkcob)</span></h1>
   <div id="meta" class="muted">読み込み中…</div>
+  <nav id="views" class="ranges" aria-label="画面の切り替え" hidden>
+    <button type="button" data-view="nas" class="active">NAS監視</button>
+    <button type="button" data-view="air">エアコン監視</button>
+  </nav>
   <div class="head-buttons">
     <button id="open-data" type="button" class="btn">データ管理</button>
     <button id="open-settings" type="button" class="btn">設定</button>
@@ -36,6 +40,7 @@
     <p id="setup-message" role="status"></p>
   </section>
 
+  <div id="view-nas">
   <div class="row">
     <section class="now">
       <h2>現在の温度</h2>
@@ -55,7 +60,7 @@
   <section>
     <div class="chart-head">
       <h2>推移</h2>
-      <div id="ranges" class="ranges">
+      <div class="ranges periods">
         <button data-h="6">6時間</button>
         <button data-h="24" class="active">24時間</button>
         <button data-h="168">7日</button>
@@ -66,6 +71,25 @@
     </div>
     <div id="charts" class="charts"></div>
   </section>
+  </div>
+
+  <div id="view-air" hidden>
+    <div id="air-now"></div>
+    <section>
+      <div class="chart-head">
+        <h2>推移</h2>
+        <div class="ranges periods">
+          <button data-h="6">6時間</button>
+          <button data-h="24" class="active">24時間</button>
+          <button data-h="168">7日</button>
+          <button data-h="720">30日</button>
+          <button data-h="8760">1年</button>
+          <button data-h="0">全期間</button>
+        </div>
+      </div>
+      <div id="air-charts"></div>
+    </section>
+  </div>
 </main>
 
 <dialog id="settings" aria-labelledby="settings-title">
@@ -80,10 +104,43 @@
       <span><b>すべての項目を記録する</b><br><span class="muted" id="record-all-size"></span></span></label>
     <p class="muted" id="settings-help"></p>
     <div id="settings-items"></div>
+    <fieldset id="air-open" class="air-open" hidden><legend>エアコン</legend>
+      <p><span id="air-summary"></span><button type="button" class="btn" id="open-air">エアコンの設定を開く</button></p>
+    </fieldset>
     <p id="settings-error" class="error" hidden></p>
     <div class="dialog-foot">
       <button type="button" class="btn" id="settings-cancel">キャンセル</button>
       <button type="submit" class="btn primary" id="settings-save">保存</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="air-settings" aria-labelledby="air-title">
+  <form novalidate>
+    <h2 id="air-title">エアコンの設定</h2>
+    <label class="record-all"><input type="checkbox" id="air-enabled">
+      <span><b>エアコンの情報も記録する</b><br><span class="muted">画面の上に「エアコン監視」のボタンが出ます。読み取るだけで、エアコンの運転は変えません。</span></span></label>
+    <div id="air-fields" hidden>
+      <p class="air-buttons"><button type="button" class="btn" id="air-find">エアコンを探す</button>
+        <button type="button" class="btn" id="air-add">＋ アドレスを入れて追加</button></p>
+      <p id="air-find-message" class="muted" role="status"></p>
+      <div id="air-found"></div>
+      <div id="air-units"></div>
+      <fieldset class="air-common"><legend>アドレスが変わったとき</legend>
+        <label><input type="checkbox" id="air-search">見つからないときは自動で探し直す</label>
+        <p class="muted note">エアコンの IP アドレスは、ルーターの自動割り当て（DHCP）で変わることがあります。
+          チェックすると、5 分続けて読めないときに同じネットワークの機器へ読み取りの問い合わせを送り、登録したエアコンだと確かめてから新しいアドレスに切り替えます。
+          見つからなければ 1 時間ごとに探します。
+          チェックしないときは、ルーターでアドレスを固定するか、変わるたびにここで直してください。</p>
+      </fieldset>
+      <fieldset class="air-common"><legend>記録</legend>
+        <p class="every">記録の間隔<select id="air-every" aria-label="エアコンの記録の間隔"></select></p>
+      </fieldset>
+    </div>
+    <p id="air-settings-error" class="error" hidden></p>
+    <div class="dialog-foot">
+      <button type="button" class="btn" id="air-cancel">キャンセル</button>
+      <button type="submit" class="btn primary" id="air-save">保存</button>
     </div>
   </form>
 </dialog>

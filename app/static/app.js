@@ -26,7 +26,12 @@ const tipTime = (t, span) => new Date(t * 1000).toLocaleString("ja-JP", span > 3
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const num = (v) => (v == null ? "—" : Number(v).toLocaleString("ja-JP"));
 
+// エアコンの画面の色は固定 (ほかのグラフの色の割り当てに影響しないよう、別に持つ)
+const AIR_COLORS = { "室温": "#17a589", "設定温度": "#a55eea", "外気温": "#2e86de" };
+const MODE_COLORS = { "暖房": "#f97316", "冷房": "#0ea5e9", "除湿": "#14b8a6", "送風": "#94a3b8", "自動": "#a855f7", "その他": "#94a3b8" };
+
 function colorOf(name) {
+  if (AIR_COLORS[name]) return AIR_COLORS[name];
   if (!colorMap.has(name)) colorMap.set(name, COLORS[colorMap.size % COLORS.length]);
   return colorMap.get(name);
 }
@@ -183,7 +188,7 @@ function niceStep(range, target) {
 }
 
 class Chart {
-  constructor({ kind, title, unit, fixed, hideWhenEmpty, small, minHours, count, note, prefix, rate }) {
+  constructor({ kind, title, unit, fixed, hideWhenEmpty, small, minHours, count, note, prefix, rate, box = "charts" }) {
     // title の {間隔} には、記録の間隔 (5分など) が入る
     // prefix: 系列名がこれで始まるものだけを描き、凡例からは prefix を省く (ディスクごとのグラフ用)
     Object.assign(this, { kind, title, unit, fixed, hideWhenEmpty, minHours, count, prefix, rate });
@@ -204,7 +209,7 @@ class Chart {
       <div class="chart-wrap"><canvas></canvas><div class="tooltip" hidden></div></div>
       <div class="legend"></div>` + (note ? `<p class="muted note">${esc(note)}</p>` : "");
     this.setEvery(["volume", "life", "smart"].includes(kind) ? 86400 : 300);  // 読み込むまでは既定の間隔
-    $("charts").appendChild(this.el);
+    $(box).appendChild(this.el);
     this.cv = this.el.querySelector("canvas");
     this.tip = this.el.querySelector(".tooltip");
     this.legend = this.el.querySelector(".legend");
@@ -299,11 +304,13 @@ class Chart {
     return hours === 0 ? [from, to] : [end - (to - from), end];
   }
 
+  fetch(end) { return fetchHistory(this.kind, this.minHours, end); }
+
   async load(pre) {
     const end = this.end, range = hours, seq = ++this.seq;
     let hist;
     try {
-      hist = end == null && pre ? pre : await fetchHistory(this.kind, this.minHours, end);
+      hist = end == null && pre ? pre : await this.fetch(end);
     } catch (e) { return; }
     // 読み込み中に期間を変えた・最新に戻した・新しい結果が先に届いた場合は捨てる
     if (range !== hours || (end == null) !== (this.end == null) || seq < this.shown) return;
@@ -317,6 +324,7 @@ class Chart {
       }
       this.hist = { ...this.hist, series };
     }
+    if (end == null) this.names.clear();  // 最新の表示では、いま選ばれている項目だけを凡例に出す
     Object.keys(this.hist.series).forEach((n) => this.names.add(n));
     const empty = !Object.keys(this.hist.series).length;
     // 記録する項目に選ばれていれば、まだ記録がなくてもグラフを出して待っていることを伝える
@@ -372,7 +380,9 @@ class Chart {
     const x = (t) => PAD.l + (t - t0) / (t1 - t0) * (W - PAD.l - PAD.r);
     const y = (v) => PAD.t + (hi - v) / (hi - lo) * (H - PAD.t - PAD.b);
     const gap = Math.max(hist.gap_sec ?? hist.bucket_sec * 3, 180);  // これより空いたら、記録が途切れているとみなす
-    this.geom = { t0, t1, W, series, gap };
+    const gapOf = (name) => hist.gaps?.[name] ?? gap;  // 系列ごとに記録の間隔が違うとき
+    this.geom = { t0, t1, W, series, gap, gapOf };
+    this.drawBack?.(ctx, x, W, H);
 
     // グリッドと Y 軸
     ctx.strokeStyle = line; ctx.fillStyle = muted; ctx.lineWidth = 1;
@@ -394,7 +404,9 @@ class Chart {
     ctx.beginPath(); ctx.rect(PAD.l - 3, 0, W - PAD.l - PAD.r + 6, H); ctx.clip();  // 期間の外にはみ出さない
     ctx.lineWidth = 2; ctx.lineJoin = "round";
     for (const [name, pts] of series) {
+      const gap = gapOf(name);
       ctx.strokeStyle = ctx.fillStyle = colorOf(name);
+      ctx.setLineDash(hist.dashed?.has(name) ? [5, 4] : []);  // エアコンの温度は点線
       ctx.beginPath();
       if (smooth && !this.count) smoothLine(ctx, pts, x, y, gap);
       else pts.forEach(([t, v], i) => {
@@ -406,6 +418,7 @@ class Chart {
         }
       });
       ctx.stroke();
+      ctx.setLineDash([]);
       pts.forEach(([t, v], i) => {
         const prev = i > 0 && t - pts[i - 1][0] <= gap;
         const next = i < pts.length - 1 && pts[i + 1][0] - t <= gap;
@@ -434,11 +447,11 @@ class Chart {
     const ht = best && Math.abs(best[0] - t) <= reach ? best[0] : Math.min(g.t1, Math.max(g.t0, t));
     const hits = g.series.map(([n, pts]) => {
       const p = pts.reduce((b, q) => (!b || Math.abs(q[0] - ht) < Math.abs(b[0] - ht) ? q : b), null);
-      return [n, p && Math.abs(p[0] - ht) <= g.gap ? p : null];
+      return [n, p && Math.abs(p[0] - ht) <= g.gapOf(n) ? p : null];
     });
     this.draw(ht);
     this.tip.innerHTML = `<div>${tipTime(ht, g.t1 - g.t0)}</div>` + hits.map(([n, p]) =>
-      `<div style="--c:${colorOf(n)}"><i class="sw"></i>${esc(n)}: <b>${p ? this.fmt(p[1]) : "記録なし"}</b></div>`).join("");
+      `<div style="--c:${colorOf(n)}"><i class="sw"></i>${esc(n)}: <b>${p ? this.fmt(p[1]) : "記録なし"}</b></div>`).join("") + (this.tipExtra?.(ht) ?? "");
     this.tip.hidden = false;
     const room = rect.width - this.tip.offsetWidth;  // 狭い画面でも、吹き出しがグラフからはみ出さないようにする
     const left = Math.max(0, mx + 14 > room ? Math.min(room, mx - this.tip.offsetWidth - 14) : mx + 14);
@@ -478,8 +491,129 @@ async function fetchHistory(kind, minHours, end) {
   return (await fetch(`api/history?kind=${kind}&hours=${h}` + (end == null ? "" : `&to=${end}`))).json();
 }
 
+let airInfo = null;  // エアコンの設定と今の値。サーバーが対応していないとき (画面だけ新しいとき) は null のまま
+// エアコンの記録の項目名「1 室温」を、画面に出す名前「リビング 室温」に直す
+const airName = (sensor) => {
+  const [id, item] = sensor.split(" ");
+  return `${airInfo?.units.find((u) => String(u.id) === id)?.name ?? id} ${item}`;
+};
+
+// エアコン 1 台 (id) の運転の記録から、区間ごとに、運転していた割合と一番長く使ったモードを出す
+function runsOf(id, series) {
+  const top = new Map();
+  for (const [name, pts] of Object.entries(series)) {
+    const [unit, mode] = name.split(" ");
+    if (unit !== String(id) || mode === "運転") continue;
+    for (const [t, v] of pts) if (v > (top.get(t)?.[1] ?? 0)) top.set(t, [mode, v]);
+  }
+  return (series[`${id} 運転`] ?? []).map(([t, v]) => ({ t, v, mode: v > 0 ? top.get(t)?.[0] ?? "その他" : null }));
+}
+const modesOf = (runs) => [...new Set(runs.map((r) => r.mode).filter(Boolean))];
+
+// 運転していた時間の背景に色を付ける。区間の一部だけ運転していたときは、その分うすくする
+function drawRuns(ctx, x, W, H, runs, sec, strength, lane = 0, lanes = 1) {
+  const h = (H - PAD.t - PAD.b) / lanes;
+  ctx.save();
+  ctx.beginPath(); ctx.rect(PAD.l, PAD.t + h * lane, W - PAD.l - PAD.r, h); ctx.clip();
+  runs.forEach(({ t, v, mode }, i) => {
+    if (!mode) return;
+    const a = Math.round(x(t)), b = Math.round(x(Math.min(runs[i + 1]?.t ?? Infinity, t + sec)));
+    ctx.globalAlpha = strength * (.25 + .75 * v / 100);
+    ctx.fillStyle = MODE_COLORS[mode];
+    ctx.fillRect(a, 0, Math.max(1, b - a), H);
+  });
+  ctx.restore();
+}
+
+// 記録が途切れている時間を [始まり, 終わり] の並びで返す。times は記録の時刻 (古い順)。
+// 記録を始める前 (earlier が false で、最初の記録より前) は、途切れたものとは数えない
+function gapsOf(times, { from, to, bucket_sec: sec, gap_sec }, earlier) {
+  const min = Math.max(gap_sec, 180), out = [];
+  if (!times.length) return earlier ? [[from, to]] : out;
+  if (earlier && times[0] - from > min) out.push([from, times[0]]);
+  times.forEach((t, i) => {
+    const next = times[i + 1] ?? to;
+    if (next - t > min) out.push([t + sec, next]);
+  });
+  return out;
+}
+
+// データがない時間の背景に、灰色の斜線を引く
+const NO_DATA = "データなし";
+function drawGaps(ctx, x, W, H, gaps, strength, lane = 0, lanes = 1) {
+  const h = (H - PAD.t - PAD.b) / lanes, top = PAD.t + h * lane;
+  ctx.save();
+  ctx.beginPath(); ctx.rect(PAD.l, top, W - PAD.l - PAD.r, h); ctx.clip();
+  ctx.beginPath();
+  for (const [a, b] of gaps) ctx.rect(x(a), top, Math.max(1, x(b) - x(a)), h);
+  ctx.clip();
+  ctx.strokeStyle = ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--muted");
+  ctx.globalAlpha = strength * .25;
+  if (gaps.length) ctx.fillRect(PAD.l, top, W, h);
+  ctx.globalAlpha = strength;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  if (gaps.length) for (let p = PAD.l - H; p < W; p += 7) { ctx.moveTo(p, H); ctx.lineTo(p + H, 0); }
+  ctx.stroke();
+  ctx.restore();
+}
+const gapLegend = (off) => `<span data-n="${NO_DATA}" class="${off ? "off" : ""}"><i class="sw gap"></i>${NO_DATA}</span>`;
+
+// 吹き出しの「運転: 暖房」の行
+function runTip(label, t, runs, sec, gap, gaps) {
+  if (gaps.some(([a, b]) => t >= a && t < b)) return `<div><i class="sw gap"></i>${esc(label)}: <b>記録なし</b></div>`;
+  if (!runs.length) return "";
+  const r = runs.reduce((b, q) => (Math.abs(q.t - t) < Math.abs(b.t - t) ? q : b));
+  const text = Math.abs(r.t - t) > gap ? "記録なし" : !r.mode ? "停止"
+    : r.mode + (r.v < 100 ? `（${fmtEvery(sec)}のうち ${Math.round(r.v)}%）` : "");
+  return `<div style="--c:${MODE_COLORS[r.mode] ?? "transparent"}"><i class="sw"></i>${esc(label)}: <b>${esc(text)}</b></div>`;
+}
+const runLegend = (key, text, mode, off) =>
+  `<span data-n="${esc(key)}" class="${off ? "off" : ""}" style="--c:${MODE_COLORS[mode]}"><i class="sw band"></i>${esc(text)}</span>`;
+
+class TempChart extends Chart {
+  // 設定で選んだエアコンの温度と運転を、NAS の温度と同じ期間で重ねる
+  async fetch(end) {
+    const temp = await super.fetch(end), overlay = airInfo?.enabled ? airInfo.overlay : [];
+    const lines = overlay.filter((s) => !s.endsWith(" 運転")), bands = overlay.filter((s) => s.endsWith(" 運転"));
+    const [air, run] = await Promise.all([lines.length ? fetchRange("air", temp) : null, bands.length ? fetchRange("airrun", temp) : null]);
+    const series = { ...temp.series }, gaps = {}, dashed = new Set();
+    for (const s of lines) {
+      if (!air.series[s]) continue;
+      const name = airName(s);
+      series[name] = air.series[s];
+      gaps[name] = Math.max(air.gap_sec, 180);
+      dashed.add(name);
+    }
+    return { ...temp, series, gaps, dashed, bucket_sec: Math.max(temp.bucket_sec, air?.bucket_sec ?? 0),
+             bands: bands.map((s) => ({ name: airName(s), runs: runsOf(s.split(" ")[0], run.series),
+               gaps: gapsOf((run.series[s] ?? []).map((p) => p[0]), run, run.earlier?.includes(s)) })),
+             runSec: run?.bucket_sec, runGap: Math.max(run?.gap_sec ?? 0, 180) };
+  }
+
+  // 2 台以上のときは、上下に分けて塗る
+  bands() { return (this.hist?.bands ?? []).filter((b) => !this.hidden.has(b.name)); }
+  drawBack(ctx, x, W, H) {
+    this.bands().forEach((b, i, all) => {
+      drawRuns(ctx, x, W, H, b.runs, this.hist.runSec, .08, i, all.length);
+      if (!this.hidden.has(NO_DATA)) drawGaps(ctx, x, W, H, b.gaps, .22, i, all.length);
+    });
+  }
+  tipExtra(t) { return this.bands().map((b) => runTip(b.name, t, b.runs, this.hist.runSec, this.hist.runGap, b.gaps)).join(""); }
+  renderLegend() {
+    super.renderLegend();
+    this.legend.innerHTML += (this.hist?.bands ?? []).flatMap((b) => modesOf(b.runs).map((m) =>
+      runLegend(b.name, `${b.name.replace(/ 運転$/, "")} ${m}中`, m, this.hidden.has(b.name)))).join("") +
+      (this.bands().some((b) => b.gaps.length) ? gapLegend(this.hidden.has(NO_DATA)) : "");
+  }
+}
+
+// すでに読んだ履歴 like と同じ期間を読む
+const fetchRange = async (kind, like) =>
+  (await fetch(`api/history?kind=${kind}&hours=${(like.to - like.from) / 3600}&to=${like.to}`)).json();
+
 const charts = [
-  new Chart({ kind: "temp", title: "温度（{間隔}ごとの平均）", unit: "℃" }),
+  new TempChart({ kind: "temp", title: "温度（{間隔}ごとの平均）", unit: "℃" }),
   new Chart({ kind: "cpu", title: "使用率（{間隔}ごとの平均）", unit: "%", fixed: [0, 100], small: true }),
   new Chart({ kind: "net", title: "通信量（1秒あたり・{間隔}ごとの平均）", rate: true, hideWhenEmpty: true, small: true }),
   new Chart({ kind: "volume", title: "ボリューム使用率（{間隔}ごと）", unit: "%", fixed: [0, 100],
@@ -513,6 +647,124 @@ async function loadSmartCharts() {
   applyOrder();
   await Promise.all([...smartCharts.values()].map((c) => c.load(hist)));
 }
+
+// ---- エアコンの画面 ----------------------------------------------------------
+// 設定で有効にしたときだけ、画面の上に切り替えボタンが出る
+
+class AirChart extends Chart {
+  // エアコン 1 台の温度と運転を、同じ期間でまとめて読む
+  async fetch(end) {
+    const air = await fetchHistory("air", 0, end), run = await fetchRange("airrun", air);
+    const series = {};
+    for (const [n, pts] of Object.entries(air.series)) {
+      const [unit, item] = n.split(" ");
+      if (unit === String(this.unit)) series[item] = pts;
+    }
+    // 運転を記録していないエアコンでは、温度の記録の途切れを見る
+    const runs = runsOf(this.unit, run.series), mine = (s) => s.startsWith(`${this.unit} `);
+    const gaps = runs.length ? gapsOf(runs.map((r) => r.t), run, run.earlier?.some(mine))
+      : gapsOf([...new Set(Object.values(series).flat().map((p) => p[0]))].sort((a, b) => a - b), air, air.earlier?.some(mine));
+    return { ...air, series, runs, gaps, runSec: run.bucket_sec, runGap: Math.max(run.gap_sec, 180) };
+  }
+
+  drawBack(ctx, x, W, H) {
+    if (!this.hidden.has("運転")) drawRuns(ctx, x, W, H, this.hist.runs, this.hist.runSec, .14);
+    if (!this.hidden.has(NO_DATA)) drawGaps(ctx, x, W, H, this.hist.gaps, .4);
+  }
+  tipExtra(t) {
+    return this.hidden.has("運転") ? "" : runTip("運転", t, this.hist.runs, this.hist.runSec, this.hist.runGap, this.hist.gaps);
+  }
+  renderLegend() {
+    super.renderLegend();
+    this.legend.innerHTML += modesOf(this.hist?.runs ?? []).map((m) => runLegend("運転", `${m}の運転中`, m, this.hidden.has("運転"))).join("") +
+      (this.hist?.gaps.length ? gapLegend(this.hidden.has(NO_DATA)) : "");
+  }
+}
+const airCharts = new Map();  // エアコンの番号 -> Chart
+function syncAirCharts() {
+  const units = airInfo?.enabled ? airInfo.units : [];
+  for (const [id, c] of airCharts) {
+    if (!units.some((u) => u.id === id)) { c.el.remove(); airCharts.delete(id); }
+  }
+  for (const u of units) {
+    let c = airCharts.get(u.id);
+    if (!c) {
+      c = new AirChart({ kind: "air", title: "", unit: "℃", box: "air-charts",
+        note: " " });  // 中身は下で入れる
+      c.unit = u.id;
+      c.el.querySelector("h3").removeAttribute("title");
+      airCharts.set(u.id, c);
+    }
+    c.title = `${u.name}（{間隔}ごとの平均）`;
+    c.el.querySelector(".note").textContent = "上の名前を押すと、線や背景の色を消したり出したりできます" +
+      (u.items.includes("外気温") ? `。外気温は、${OUTDOOR_NOTES[u.type]}` : "");
+    c.setEvery(c.every);
+    $("air-charts").append(c.el);  // 設定の順に並べる
+  }
+}
+
+let view = location.hash === "#air" ? "air" : "nas";
+
+async function fetchAir() {
+  const res = await fetch("api/air");
+  return res.ok ? res.json() : null;
+}
+
+function showView() {
+  const on = !!airInfo?.enabled;
+  if (!on) view = "nas";
+  $("views").hidden = !on;
+  $("views").querySelectorAll("button").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
+  $("view-nas").hidden = view !== "nas";
+  $("view-air").hidden = view !== "air";
+}
+
+async function loadAir() {
+  try { airInfo = await fetchAir(); } catch (e) { return; }  // つながらないことは loadCurrent が伝える
+  showView();
+  syncAirCharts();
+  if (view === "air") renderAir();
+}
+
+// 停止中の外気温の注意書き。故障と間違えないように出す。
+// 三菱重工は記録しない作り。ECHONET Lite は返ってきた値を記録するが、停止中に正しい値が返るかは確かめていない
+const OUTDOOR_NOTES = { wfrac: "停止中は記録しません", echonet: "停止中は正しく取れないことがあります" };
+
+function renderAir() {
+  $("air-now").innerHTML = airInfo.units.map(({ name, values: v, error, last_success: last, model, items, note, moved, type }) => {
+    const cards = [];
+    if (items.includes("運転")) {
+      const text = v?.on == null ? "—" : v.on ? v.mode ?? "運転中" : "停止";
+      cards.push(["運転", text, "", v?.on ? MODE_COLORS[v.mode] ?? "#94a3b8" : "var(--line)"]);
+    }
+    for (const n of ["室温", "設定温度", "外気温"]) if (items.includes(n)) cards.push([n, v?.[n] ?? "—", "℃", AIR_COLORS[n]]);
+    // 四角の中に入れると高さがそろわないので、下に 1 行で出す
+    const outdoor = items.includes("外気温") && v && !v.on ? `<p class="muted note below">外気温は、${OUTDOOR_NOTES[type]}</p>` : "";
+    const meta = [model ?? "型番なし", last ? `${fmtTime(last, true)} 更新` : error ? "" : "最初の取得を待っています"].filter(Boolean).join(" ・ ");
+    // アドレスを自動で切り替えたことは、1 週間知らせる
+    const changed = moved && Date.now() / 1000 - moved.ts < 7 * 86400
+      ? `<p class="muted note moved">${esc(fmtTime(moved.ts, true))} に、変わったアドレス（${esc(moved.from)} から）へ自動で切り替えました。</p>` : "";
+    return `<section><h2>${esc(name)} <span class="muted note">${esc(meta)}</span></h2>` +
+      (error ? `<div class="error">${esc(error)}${note ? `<br>${esc(note)}` : ""}</div>` : "") +
+      `<div class="cards">${cards.map(([n, value, unit, color]) => `
+        <div class="card" style="--c:${color}">
+          <div class="name">${esc(n)}</div>
+          <div class="value">${esc(value)}<small> ${unit}</small></div>
+        </div>`).join("")}</div>${outdoor}${changed}</section>`;
+  }).join("");
+}
+
+function setView(next) {
+  view = next;
+  showView();
+  history.replaceState(null, "", view === "air" ? "#air" : location.pathname);  // 再読み込みしても同じ画面を出す
+  if (view === "air") renderAir();
+  loadCharts();
+}
+$("views").addEventListener("click", (e) => {
+  const next = e.target.closest("button")?.dataset.view;
+  if (next && next !== view) setView(next);
+});
 
 // ---- グラフの並べ替え --------------------------------------------------------
 // 見出しをつかんで動かす。グラフの上はカーソルとホイールの操作に使うので、つかめるのは見出しだけ。
@@ -600,32 +852,34 @@ $("charts").addEventListener("pointerdown", (e) => {
 
 // 記録や設定が変わったとき: なくなった項目が凡例に残らないよう、系列名を集め直して最新の表示に戻す
 function resetCharts() {
-  [...charts, ...smartCharts.values()].forEach((c) => { c.names.clear(); c.end = null; });
+  allCharts().forEach((c) => { c.names.clear(); c.end = null; });
   loadCharts();
 }
 
-const loadCharts = () => Promise.all([...charts.map((c) => c.load()), loadSmartCharts()]);
+const allCharts = () => [...charts, ...smartCharts.values(), ...airCharts.values()];
+// 見えている画面のグラフだけを読む
+const loadCharts = () => (view === "air" ? Promise.all([...airCharts.values()].map((c) => c.load())) : Promise.all([...charts.map((c) => c.load()), loadSmartCharts()]));
 
-window.addEventListener("resize", () => [...charts, ...smartCharts.values()].forEach((c) => c.draw()));
+window.addEventListener("resize", () => allCharts().forEach((c) => c.draw()));
 // 選んだ期間はブラウザに覚えさせ、次に開いたときも同じ期間で表示する (保存できない環境では 24 時間から)
 const RANGE_KEY = "nas-temp.hours";
-const markRange = () => document.querySelectorAll("#ranges button")
+const markRange = () => document.querySelectorAll(".periods button")
   .forEach((b) => b.classList.toggle("active", +b.dataset.h === hours));
 try {
   const saved = localStorage.getItem(RANGE_KEY);
-  if ([...document.querySelectorAll("#ranges button")].some((b) => b.dataset.h === saved)) hours = +saved;
+  if ([...document.querySelectorAll(".periods button")].some((b) => b.dataset.h === saved)) hours = +saved;
 } catch (e) { /* 既定のまま */ }
 markRange();
 
-$("ranges").addEventListener("click", (e) => {
+document.querySelectorAll(".periods").forEach((el) => el.addEventListener("click", (e) => {
   const b = e.target.closest("button");
   if (!b) return;
   hours = +b.dataset.h;
   markRange();
   try { localStorage.setItem(RANGE_KEY, b.dataset.h); } catch (e) { /* 覚えられなくても表示は変える */ }
-  [...charts, ...smartCharts.values()].forEach((c) => { c.end = null; });  // 期間を選び直したら最新に戻す
+  allCharts().forEach((c) => { c.end = null; });  // 期間を選び直したら最新に戻す
   loadCharts();
-});
+}));
 
 // 線のつなぎ方 (直線・なめらか) もブラウザに覚えさせる。選ぶのは設定画面
 const SMOOTH_KEY = "nas-temp.smooth";
@@ -673,8 +927,162 @@ function settingsSize(every) {
   $("record-all-size").textContent = `グラフに出さない項目も記録します。この NAS では全部で 1 年に約 ${Math.max(1, Math.round(mb))} MB です。`;
 }
 
+// ---- エアコンの設定画面 ---------------------------------------------------------
+
+const airBox = $("air-settings");
+const airError = (msg) => { $("air-settings-error").hidden = !msg; $("air-settings-error").textContent = msg || ""; };
+const field = (el, name) => el.querySelector(`[data-f="${name}"]`);
+
+function addAirUnit(u) {
+  const el = document.createElement("fieldset");
+  el.className = "air-unit";
+  el.dataset.id = u.id ?? "";
+  el.innerHTML = `<legend></legend>
+    <div class="air-row"><span>名前</span><div><input type="text" data-f="name" maxlength="20" placeholder="リビング" aria-label="名前"></div></div>
+    <div class="air-row"><span>種類</span><div><select data-f="type" aria-label="種類">${airInfo.types.map((t) =>
+      `<option value="${esc(t.id)}">${esc(t.label)}</option>`).join("")}</select></div></div>
+    <div class="air-row"><span>IP アドレス</span><div><input type="text" data-f="address" placeholder="192.168.1.20" inputmode="decimal"
+      maxlength="15" autocomplete="off" spellcheck="false" aria-label="IP アドレス"><button type="button" class="btn test">つながるか試す</button></div></div>
+    <p class="air-message muted" role="status"></p>
+    <div class="air-items">${airInfo.choices.map((n) => `<label><input type="checkbox" value="${esc(n)}"${u.items.includes(n) ? " checked" : ""}>` +
+      `${esc(n === "運転" ? "運転の入切とモード" : n)}</label>`).join("")}</div>
+    <p class="muted note">使えることを確かめた機種: <b data-f="verified"></b><br><span data-f="note"></span></p>
+    <p class="remove"><button type="button" class="btn danger">このエアコンを外す</button></p>`;
+  const say = (text, bad) => { const m = el.querySelector(".air-message"); m.textContent = text; m.className = `air-message ${bad ? "bad" : "muted"}`; };
+  const about = () => {
+    const t = airInfo.types.find((x) => x.id === field(el, "type").value);
+    field(el, "verified").textContent = t.verified;
+    field(el, "note").textContent = t.note;
+  };
+  field(el, "name").value = u.name;
+  field(el, "type").value = u.type;
+  field(el, "address").value = u.address;
+  about();
+  if (u.model) say(`いまの相手: ${u.model}`);
+  field(el, "type").addEventListener("change", () => { about(); say(""); });
+  field(el, "address").addEventListener("input", () => say(""));
+  el.querySelector(".remove button").addEventListener("click", () => { el.remove(); numberAirUnits(); renderFound(); });
+  el.querySelector(".test").addEventListener("click", async (e) => {
+    e.target.disabled = true;
+    say("エアコンに聞いています…");
+    try {
+      const res = await fetch("api/air/test", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: field(el, "type").value, address: field(el, "address").value.trim() }) });
+      const v = await res.json();
+      if (!res.ok) throw new Error(v.error);
+      say(["つながりました", v.model ?? "型番なし", v.on == null ? "" : v.on ? `${v.mode}の運転中` : "停止中",
+        ...["室温", "設定温度", "外気温"].map((n) => (v[n] == null ? "" : `${n} ${v[n]}℃`))].filter(Boolean).join(" ・ "));
+    } catch (err) { say(`つながりませんでした: ${err.message}`, true); }
+    e.target.disabled = false;
+  });
+  $("air-units").append(el);
+  numberAirUnits();
+}
+function numberAirUnits() {
+  const all = [...$("air-units").children];
+  all.forEach((el, i) => { el.querySelector("legend").textContent = `${i + 1} 台目`; });
+  $("air-add").disabled = all.length >= airInfo.max_units;
+}
+// 家の中を探して一覧にし、選んだものを登録欄に入れる
+let airFound = [];
+function renderFound() {
+  const used = new Set([...$("air-units").children].map((el) => field(el, "address").value.trim()));
+  $("air-found").innerHTML = airFound.map((f, i) => `<div><b>${esc(f.model ?? "型番なし")}</b><span class="muted">${esc(f.address)}</span>` +
+    (used.has(f.address) ? `<span class="muted done">下の欄にあります</span>` : `<button type="button" class="btn" data-i="${i}">登録欄に入れる</button>`) + "</div>").join("");
+}
+$("air-find").addEventListener("click", async () => {
+  airFound = [];
+  renderFound();
+  $("air-find").disabled = true;
+  $("air-find-message").textContent = "同じネットワークの機器に聞いて、エアコンを探しています。10〜20 秒ほどかかります…";
+  try {
+    const res = await fetch("api/air/find", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    const v = await res.json();
+    if (!res.ok) throw new Error(v.error);
+    airFound = v.found;
+    $("air-find-message").textContent = airFound.length ? `${airFound.length} 台見つかりました。`
+      : "対応しているエアコンは見つかりませんでした。エアコンが Wi-Fi につながっているか確かめてください。";
+  } catch (err) { $("air-find-message").textContent = `探せませんでした: ${err.message}`; }
+  renderFound();
+  $("air-find").disabled = false;
+});
+$("air-found").addEventListener("click", (e) => {
+  const f = airFound[e.target.closest("button")?.dataset.i];
+  if (!f) return;
+  // 何も入れていない欄があれば、それを使う
+  [...$("air-units").children].filter((el) => !field(el, "address").value.trim() && !field(el, "name").value.trim()).forEach((el) => el.remove());
+  addAirUnit({ name: (f.model ?? "エアコン").slice(0, 20), type: f.type, address: f.address, items: airInfo.choices });
+  renderFound();
+});
+$("air-units").addEventListener("input", renderFound);
+
+const newAirUnit = () => addAirUnit({ name: "", type: airInfo.types[0].id, address: "", items: airInfo.choices });
+$("air-add").addEventListener("click", newAirUnit);
+$("air-enabled").addEventListener("change", () => {
+  $("air-fields").hidden = !$("air-enabled").checked;
+  if ($("air-enabled").checked && !$("air-units").children.length) newAirUnit();
+});
+
+async function openAir() {
+  airError("");
+  $("air-units").innerHTML = $("air-found").innerHTML = $("air-find-message").textContent = "";
+  airFound = [];
+  $("air-save").disabled = true;
+  airBox.showModal();
+  await loadAir();
+  if (!airInfo) { airError("エアコンの設定を読み込めません。"); return; }
+  $("air-enabled").checked = airInfo.enabled;
+  $("air-fields").hidden = !airInfo.enabled;
+  $("air-search").checked = airInfo.search;
+  airInfo.units.forEach(addAirUnit);
+  $("air-every").innerHTML = airInfo.interval.options.map((s) =>
+    `<option value="${s}"${s === airInfo.interval.sec ? " selected" : ""}>${fmtEvery(s)}ごと</option>`).join("");
+  $("air-save").disabled = false;
+}
+$("open-air").addEventListener("click", openAir);
+$("air-cancel").addEventListener("click", () => airBox.close());
+
+airBox.querySelector("form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  airError("");
+  $("air-save").disabled = true;
+  $("air-save").textContent = "確かめています…";  // 新しく足したエアコンには、実際につないでみる
+  try {
+    const body = { enabled: $("air-enabled").checked, search: $("air-search").checked, interval: +$("air-every").value,
+      units: [...$("air-units").children].map((el) => ({ id: el.dataset.id ? +el.dataset.id : null, name: field(el, "name").value.trim(),
+        type: field(el, "type").value, address: field(el, "address").value.trim(),
+        items: [...el.querySelectorAll(".air-items input:checked")].map((c) => c.value) })) };
+    const res = await fetch("api/air", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    if (!res.ok) throw new Error((await res.json()).error);
+    airBox.close();
+    await loadAir();
+    renderAirPart();
+    resetCharts();
+    setTimeout(loadAir, 8000);  // 最初の値は数秒で読めるので、次の更新を待たずに出す
+  } catch (err) { airError(`保存できませんでした: ${err.message}`); }
+  $("air-save").disabled = false;
+  $("air-save").textContent = "保存";
+});
+
+// NAS の設定画面のうち、エアコンに関わる部分
+function renderAirPart() {
+  $("air-open").hidden = !airInfo;
+  if (!airInfo) return;
+  $("air-summary").textContent = airInfo.enabled ? `${airInfo.units.map((u) => u.name).join("・")}を記録しています` : "記録していません";
+  const box = $("air-overlay");
+  if (!box) return;
+  const can = airInfo.enabled ? airInfo.units.flatMap((u) => ["室温", "外気温", "運転"].filter((i) => u.items.includes(i)).map((i) => `${u.id} ${i}`)) : [];
+  box.hidden = !can.length;
+  box.innerHTML = `<p class="muted">エアコンの情報を重ねる（温度は点線、運転中の時間は背景の薄い色）</p>` + can.map((s) =>
+    `<label><input type="checkbox" data-overlay="${esc(s)}"${airInfo.overlay.includes(s) ? " checked" : ""}>${esc(airName(s))}${s.endsWith(" 運転") ? "中の表示" : ""}</label>`).join("") +
+    airInfo.units.filter((u) => u.items.includes("外気温")).map((u) =>
+      `<p class="muted note">${esc(u.name)}の外気温は、${OUTDOOR_NOTES[u.type]}。</p>`).join("");
+}
+
 $("open-settings").addEventListener("click", async () => {
+  if (view === "air") { openAir(); return; }  // 「設定」は、いま見ている画面の設定を開く
   settingsError("");
+  $("air-open").hidden = true;
   $("settings-items").innerHTML = "";
   $("record-all").disabled = true;
   $("settings-save").disabled = true;
@@ -682,6 +1090,8 @@ $("open-settings").addEventListener("click", async () => {
   settingsBox.showModal();
   try {
     const { items, record_all: all, intervals } = await (await fetch("api/settings")).json();
+    await loadAir();
+    renderAirPart();
     $("record-all").checked = $("record-all").defaultChecked = all;
     settingsHelp();
     if (!items.length) { settingsError("NAS からの最初の取得を待っています。少し待ってから開き直してください。"); return; }
@@ -699,9 +1109,11 @@ $("open-settings").addEventListener("click", async () => {
       <fieldset data-kind="${list[0].kind}"><legend>グラフ「${esc(title)}」</legend>` + list.map((i) => `
         <label><input type="checkbox" data-id="${esc(i.id)}"${i.recorded ? " checked" : ""}>${esc(i.name)}
           <span class="now-value">${itemValue(i)}</span></label>`).join("") +
-        (list.some((i) => i.id === "temp:システム") ? systemNote : "") + `
+        (list.some((i) => i.id === "temp:システム") ? systemNote : "") +
+        (list[0].kind === "temp" ? `<div id="air-overlay" class="overlay" hidden></div>` : "") + `
         ${everyField(list[0].kind, title, intervals[list[0].kind])}
       </fieldset>`).join("");
+    renderAirPart();
     recordKinds = items.map((i) => i.kind);
     settingsSize(intervals);
     // エラー数の間隔は全ディスクで共通なので、1 つ変えたらほかのディスクもそろえる
@@ -731,6 +1143,8 @@ settingsBox.querySelector("form").addEventListener("submit", async (e) => {
     if (s.value !== s.dataset.saved) every[s.dataset.every] = +s.value;
   });
   if (Object.keys(every).length) body.intervals = every;
+  const overlay = [...settingsBox.querySelectorAll("input[data-overlay]")];
+  if (overlay.some((c) => c.checked !== c.defaultChecked)) body.air_overlay = overlay.filter((c) => c.checked).map((c) => c.dataset.overlay);
   $("settings-save").disabled = true;
   try {
     const res = await fetch("api/settings", { method: "POST",
@@ -738,6 +1152,7 @@ settingsBox.querySelector("form").addEventListener("submit", async (e) => {
     if (!res.ok) throw new Error((await res.json()).error);
     setSmooth($("line-smooth").checked);
     settingsBox.close();
+    await loadAir();
     resetCharts();
   } catch (err) {
     settingsError(`保存できませんでした: ${err.message}`);
@@ -846,6 +1261,7 @@ $("confirm-ok").addEventListener("click", async () => {
 
 async function tick() {
   await loadCurrent();
+  await loadAir();
   await loadCharts();
   setTimeout(tick, Math.max(15, Math.min(interval, 300)) * 1000);
 }

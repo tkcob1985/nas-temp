@@ -8,6 +8,7 @@
           --ok: #4ade80; --warn: #fbbf24; --bad: #f87171; }
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }  /* display を指定した要素でも、hidden なら隠す */
 body { margin: 0; background: var(--bg); color: var(--text); font-size: 13px;
        font-family: system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Yu Gothic UI", sans-serif; }
 header { padding: 8px 12px 4px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 12px; }
@@ -54,9 +55,43 @@ h2 .note { margin-left: 8px; }
 .chart-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 4px; }
 .chart-head h2 { margin: 0; }
 .ranges { display: flex; flex-wrap: wrap; gap: 3px; }
+#views { display: grid; grid-template-columns: 1fr 1fr; }  /* 画面の切り替えは、長い方の名前に幅をそろえる */
 .ranges button { font: inherit; font-size: 12px; padding: 2px 8px; border: 1px solid var(--line);
                  background: transparent; color: var(--text); border-radius: 5px; cursor: pointer; }
 .ranges button.active { background: var(--text); color: var(--panel); border-color: var(--text); }
+
+/* エアコンの画面 */
+#view-air .chart-wrap { height: 300px; }
+#view-air .chart h3 { cursor: default; }
+#view-air .grip { display: none; }
+#air-charts { display: grid; gap: 8px; }
+/* 今の状態は、4 項目が 1 行に入る幅 (440px) が取れるだけ、エアコンを横に並べる */
+#air-now { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr)); gap: 8px; margin-bottom: 8px; }
+#air-now section { margin-bottom: 0; min-width: 0; }
+#air-now .below { margin-top: 5px; }
+#air-now .cards { grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); }
+.moved { margin: 6px 0 0; }
+.air-open p { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; margin: 4px 0; }
+.air-unit, .air-common { grid-template-columns: 1fr !important; }
+.air-unit p, .air-common p { margin: 4px 0; }
+.air-row { display: grid; grid-template-columns: 88px minmax(0, 1fr); align-items: center; gap: 6px 8px; margin: 4px 0; }
+.air-row > span:first-child { color: var(--muted); font-size: 12px; }
+.air-row > div { display: flex; flex-wrap: wrap; gap: 6px; }
+.air-row input[type="text"], .air-row select { font: inherit; min-width: 0; padding: 4px 8px; border: 1px solid var(--line);
+                                               border-radius: 5px; background: var(--bg); color: var(--text); }
+.air-row [data-f="address"] { width: 140px; }
+.air-items { display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; }
+.air-message:empty, #air-find-message:empty, #air-found:empty { display: none; }
+.air-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+#air-found { border: 1px solid var(--line); border-radius: 6px; padding: 2px 10px; margin-bottom: 8px; }
+#air-found div { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 5px 0; }
+#air-found div + div { border-top: 1px solid var(--line); }
+#air-found button, #air-found .done { margin-left: auto; }
+#air-units .btn.danger { margin: 0 0 0 auto; }
+.air-unit .remove { display: flex; }
+.overlay { grid-column: 1 / -1; border-top: 1px solid var(--line); margin-top: 4px; padding-top: 5px;
+           display: grid; grid-template-columns: 1fr 1fr; gap: 0 16px; }
+.overlay p { grid-column: 1 / -1; margin: 0; }
 
 /* グラフは 2 列に並べる */
 .charts { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
@@ -65,6 +100,7 @@ h2 .note { margin-left: 8px; }
          border-radius: 6px; padding: 4px 8px 6px;
          background: color-mix(in srgb, var(--accent) 5%, var(--panel)); }
 .chart[data-kind="temp"]  { --accent: #d9534f; }
+.chart[data-kind="air"]   { --accent: #0d9488; }
 .chart[data-kind="cpu"]   { --accent: #2a9d8f; }
 .chart[data-kind="net"]   { --accent: #0891b2; }
 .chart[data-kind="volume"] { --accent: #d18b1f; }
@@ -95,6 +131,7 @@ canvas { width: 100%; height: 100%; display: block; touch-action: pan-y pinch-zo
            border-radius: 6px; padding: 4px 8px; font-size: 11px; box-shadow: 0 4px 12px rgb(0 0 0 / .15);
            white-space: nowrap; font-variant-numeric: tabular-nums; z-index: 1; }
 .tooltip .sw, .legend .sw { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; background: var(--c); }
+.tooltip .sw.gap, .legend .sw.gap { background: repeating-linear-gradient(135deg, var(--muted) 0 1px, transparent 1px 3px); outline: 1px solid var(--line); }
 .legend { display: flex; flex-wrap: wrap; gap: 2px 10px; margin-top: 2px; font-size: 11px; }
 .legend span { cursor: pointer; user-select: none; }
 .legend span.off { opacity: .35; }
@@ -152,7 +189,7 @@ dialog .every select { font: inherit; color: var(--text); background: var(--bg);
   .legend span { padding: 6px 0; }
   .grip { width: 9px; height: 13.6px; margin: 4px 10px 4px 4px; vertical-align: middle; }
   dialog label { padding: 7px 0; }
-  .setup input, dialog .every select { font-size: 16px; min-height: 36px; }  /* 16px 未満だと iPhone が勝手に拡大する */
+  .setup input, .air-row input[type="text"], .air-row select, dialog .every select { font-size: 16px; min-height: 36px; }  /* 16px 未満だと iPhone が勝手に拡大する */
 }
 
 /* スマホなどの狭い画面: すべて縦 1 列に並べる */
@@ -164,6 +201,8 @@ dialog .every select { font: inherit; color: var(--text); background: var(--bg);
   h2 .note { display: block; margin: 2px 0 0; }
   .chart-wrap { height: 200px; }
   .ranges { width: 100%; }
+  #view-air .chart-wrap { height: 260px; }
+  #air-now .cards { grid-template-columns: 1fr 1fr; }
   .ranges button { flex: 1 0 auto; padding-left: 4px; padding-right: 4px; }
   /* さかのぼっている期間は、見出しと重ならないよう下の行に出す */
   .past { position: static; justify-content: space-between; margin-top: 2px; }
