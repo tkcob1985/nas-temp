@@ -510,17 +510,26 @@ function runsOf(id, series) {
 }
 const modesOf = (runs) => [...new Set(runs.map((r) => r.mode).filter(Boolean))];
 
+// 運転中の色の濃さ [明るい画面, 暗い画面]。明るい画面では、薄いと背景に紛れて見えない
+const RUN_STRENGTH = { overlay: [.24, .14], air: [.3, .14] };
+const darkMode = matchMedia("(prefers-color-scheme: dark)");
+const runStrength = (where) => RUN_STRENGTH[where][darkMode.matches ? 1 : 0];
+
 // 運転していた時間の背景に色を付ける。区間の一部だけ運転していたときは、その分うすくする
 function drawRuns(ctx, x, W, H, runs, sec, strength, lane = 0, lanes = 1) {
   const h = (H - PAD.t - PAD.b) / lanes;
   ctx.save();
   ctx.beginPath(); ctx.rect(PAD.l, PAD.t + h * lane, W - PAD.l - PAD.r, h); ctx.clip();
+  let end = -Infinity;  // 塗り終えた右端。1px より細い区間が隣と重なって、縞にならないようにする
   runs.forEach(({ t, v, mode }, i) => {
     if (!mode) return;
-    const a = Math.round(x(t)), b = Math.round(x(Math.min(runs[i + 1]?.t ?? Infinity, t + sec)));
+    const left = Math.round(x(t)), a = Math.max(left, end);
+    const b = Math.max(left + 1, Math.round(x(Math.min(runs[i + 1]?.t ?? Infinity, t + sec))));
+    if (b <= a) return;
+    end = b;
     ctx.globalAlpha = strength * (.25 + .75 * v / 100);
     ctx.fillStyle = MODE_COLORS[mode];
-    ctx.fillRect(a, 0, Math.max(1, b - a), H);
+    ctx.fillRect(a, 0, b - a, H);
   });
   ctx.restore();
 }
@@ -595,7 +604,7 @@ class TempChart extends Chart {
   bands() { return (this.hist?.bands ?? []).filter((b) => !this.hidden.has(b.name)); }
   drawBack(ctx, x, W, H) {
     this.bands().forEach((b, i, all) => {
-      drawRuns(ctx, x, W, H, b.runs, this.hist.runSec, .08, i, all.length);
+      drawRuns(ctx, x, W, H, b.runs, this.hist.runSec, runStrength("overlay"), i, all.length);
       if (!this.hidden.has(NO_DATA)) drawGaps(ctx, x, W, H, b.gaps, .22, i, all.length);
     });
   }
@@ -668,7 +677,7 @@ class AirChart extends Chart {
   }
 
   drawBack(ctx, x, W, H) {
-    if (!this.hidden.has("運転")) drawRuns(ctx, x, W, H, this.hist.runs, this.hist.runSec, .14);
+    if (!this.hidden.has("運転")) drawRuns(ctx, x, W, H, this.hist.runs, this.hist.runSec, runStrength("air"));
     if (!this.hidden.has(NO_DATA)) drawGaps(ctx, x, W, H, this.hist.gaps, .4);
   }
   tipExtra(t) {
@@ -857,6 +866,7 @@ function resetCharts() {
 }
 
 const allCharts = () => [...charts, ...smartCharts.values(), ...airCharts.values()];
+darkMode.addEventListener("change", () => allCharts().forEach((c) => c.draw()));  // 明るさの切り替えにすぐ合わせる
 // 見えている画面のグラフだけを読む
 const loadCharts = () => (view === "air" ? Promise.all([...airCharts.values()].map((c) => c.load())) : Promise.all([...charts.map((c) => c.load()), loadSmartCharts()]));
 
@@ -1103,7 +1113,7 @@ $("open-settings").addEventListener("click", async () => {
       groups.get(title).push({ ...i, name: disk ? i.sensor.slice(disk.length + 1) : labelOf(i.sensor) });
     }
     const hasCpuTemp = items.some((i) => i.id === "temp:CPU");
-    const systemNote = `<p class="muted note">※「システム」は、CPU とディスクのうち一番熱いものとほぼ同じ値です。` +
+    const systemNote = `<p class="muted note">※「システム」は NAS が出す値で、どこの温度かははっきりしません（機種によって出方が違います）。` +
       (hasCpuTemp ? "「CPU」を記録していれば、選ぶ必要はありません。" : "この NAS では CPU の温度が読めないので、代わりに使います。") + "</p>";
     $("settings-items").innerHTML = [...groups].map(([title, list]) => `
       <fieldset data-kind="${list[0].kind}"><legend>グラフ「${esc(title)}」</legend>` + list.map((i) => `

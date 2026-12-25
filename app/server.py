@@ -199,7 +199,7 @@ def is_selected(kind: str, sensor: str) -> bool:
     if chosen is not None:
         return chosen
     if kind == "temp" and sensor == "システム":
-        # システム温度は「CPU とディスクで一番熱いもの」とほぼ同じ値なので、CPU 温度が読めない NAS でだけ使う
+        # システム温度はどこの温度かはっきりせず、機種によって出方も違うので、CPU 温度が読めない NAS でだけ使う
         return "CPU" not in cpu_temperatures(SNMP_HOST)
     return not (kind in ("volume", "net") or (kind, sensor) == ("cpu", "メモリ")
                 or (kind == "temp" and sensor.startswith("CPU コア")))
