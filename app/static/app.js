@@ -523,13 +523,15 @@ const runStrength = (where) => RUN_STRENGTH[where][darkMode.matches ? 1 : 0];
 // 運転していた時間の背景に色を付ける。区間の一部だけ運転していたときは、その分うすくする
 function drawRuns(ctx, x, W, H, runs, sec, strength, lane = 0, lanes = 1) {
   const h = (H - PAD.t - PAD.b) / lanes;
+  // 拡大率が 150% などのときも、区間の境目を画面の実際のドットに合わせる (ずれると境目が半透明になり、縞に見える)
+  const dpr = ctx.getTransform().a, snap = (v) => Math.round(v * dpr) / dpr, thin = Math.ceil(dpr) / dpr;
   ctx.save();
   ctx.beginPath(); ctx.rect(PAD.l, PAD.t + h * lane, W - PAD.l - PAD.r, h); ctx.clip();
-  let end = -Infinity;  // 塗り終えた右端。1px より細い区間が隣と重なって、縞にならないようにする
+  let end = -Infinity;  // 塗り終えた右端。1 ドットより細い区間が隣と重なって、縞にならないようにする
   runs.forEach(({ t, v, mode }, i) => {
     if (!mode) return;
-    const left = Math.round(x(t)), a = Math.max(left, end);
-    const b = Math.max(left + 1, Math.round(x(Math.min(runs[i + 1]?.t ?? Infinity, t + sec))));
+    const left = snap(x(t)), a = Math.max(left, end);
+    const b = Math.max(left + thin, snap(x(Math.min(runs[i + 1]?.t ?? Infinity, t + sec))));
     if (b <= a) return;
     end = b;
     ctx.globalAlpha = strength * (.25 + .75 * v / 100);
