@@ -8,7 +8,7 @@
 </head>
 <body>
 <header>
-  <h1>Synology 温度モニター <span id="version">v1.0.18</span> <span id="copyright">© 2026 karry(tkcob)</span></h1>
+  <h1>Synology 温度モニター <span id="version">v1.0.21</span> <span id="copyright">© 2026 karry(tkcob)</span></h1>
   <div id="meta" class="muted">読み込み中…</div>
   <nav id="views" class="ranges" aria-label="画面の切り替え" hidden>
     <button type="button" data-view="nas" class="active">NAS監視</button>
@@ -87,7 +87,24 @@
           <button data-h="0">全期間</button>
         </div>
       </div>
-      <div id="air-charts"></div>
+      <div id="air-charts" class="charts"></div>
+    </section>
+    <section id="usage" hidden>
+      <div class="chart-head">
+        <h2>稼働時間 <span class="muted note">電源が入っていた時間（設定温度になって休んでいる間も含む）</span></h2>
+        <div class="usage-tools">
+          <div class="ranges" id="usage-move">
+            <button type="button" data-move="-1" aria-label="前の期間">◀</button>
+            <b id="usage-period" aria-live="polite"></b>
+            <button type="button" data-move="1" aria-label="次の期間">▶</button>
+          </div>
+          <div class="ranges" id="usage-by">
+            <button type="button" data-by="day">日別</button>
+            <button type="button" data-by="month">月別</button>
+          </div>
+        </div>
+      </div>
+      <div id="usage-charts" class="charts"></div>
     </section>
   </div>
 </main>
@@ -132,6 +149,10 @@
           チェックすると、5 分続けて読めないときに同じネットワークの機器へ読み取りの問い合わせを送り、登録したエアコンだと確かめてから新しいアドレスに切り替えます。
           見つからなければ 1 時間ごとに探します。
           チェックしないときは、ルーターでアドレスを固定するか、変わるたびにここで直してください。</p>
+      </fieldset>
+      <fieldset class="air-common"><legend>画面</legend>
+        <label><input type="checkbox" id="air-usage">稼働時間のグラフを出す</label>
+        <p class="muted note">出さない間も運転の記録は続くので、また出すとその間の分も見られます。</p>
       </fieldset>
       <fieldset class="air-common"><legend>記録</legend>
         <p class="every">記録の間隔<select id="air-every" aria-label="エアコンの記録の間隔"></select></p>

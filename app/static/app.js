@@ -28,7 +28,12 @@ const num = (v) => (v == null ? "—" : Number(v).toLocaleString("ja-JP"));
 
 // エアコンの画面の色は固定 (ほかのグラフの色の割り当てに影響しないよう、別に持つ)
 const AIR_COLORS = { "室温": "#17a589", "設定温度": "#a55eea", "外気温": "#2e86de" };
-const MODE_COLORS = { "暖房": "#f97316", "冷房": "#0ea5e9", "除湿": "#14b8a6", "送風": "#94a3b8", "自動": "#a855f7", "その他": "#94a3b8" };
+const MODE_COLORS = { "暖房": "#f97316", "冷房": "#0ea5e9", "除湿": "#84cc16", "送風": "#94a3b8", "自動": "#a855f7", "その他": "#94a3b8" };
+
+// エアコンのウィンドウの色。番号で決めるので、並べ替えたり名前を変えたりしても同じ色のまま (登録は 8 台まで)。
+// 運転中の色 (オレンジ・水色・黄緑) とは紛れない色にする
+const UNIT_COLORS = ["#0d9488", "#8b5cf6", "#db2777", "#3b82f6", "#a16207", "#64748b", "#15803d", "#b91c1c"];
+const unitColor = (id) => UNIT_COLORS[(id - 1) % UNIT_COLORS.length];
 
 function colorOf(name) {
   if (AIR_COLORS[name]) return AIR_COLORS[name];
@@ -701,6 +706,7 @@ function syncAirCharts() {
       c = new AirChart({ kind: "air", title: "", unit: "℃", box: "air-charts",
         note: " " });  // 中身は下で入れる
       c.unit = u.id;
+      c.el.style.setProperty("--accent", unitColor(u.id));
       c.el.querySelector("h3").removeAttribute("title");
       airCharts.set(u.id, c);
     }
@@ -711,6 +717,171 @@ function syncAirCharts() {
     $("air-charts").append(c.el);  // 設定の順に並べる
   }
 }
+
+// ---- エアコンの稼働時間 (日別・月別) ---------------------------------------------
+const fmtSpan = (sec) => {
+  const m = Math.round(sec / 60);
+  return m < 60 ? `${m}分` : `${Math.floor(m / 60).toLocaleString("ja-JP")}時間${m % 60 ? `${m % 60}分` : ""}`;
+};
+const MISSING_MIN = 600;  // これより短い抜けはサーバーが前後から埋めるので、残るのは集めている途中の分だけ
+
+const USAGE_LEFT = 52;  // 「400時間」が入る幅
+
+// 棒の高さ height を、モードごとの時間の割合で分ける (長く使った順)。少ししか使わなかったモードも、見える高さ (4px) にし、
+// その分は一番長く使ったモードから引くので、棒全体の高さは合計の時間のまま変わらない
+function modeHeights(modes, height) {
+  const used = Object.keys(MODE_COLORS).filter((m) => modes[m] > 0).sort((a, b) => modes[b] - modes[a]);
+  if (!used.length) return [["その他", height]];
+  const [top, ...rest] = used;
+  if (height < 4 * used.length) return [[top, height]];  // 棒が低すぎて分けられない
+  const all = used.reduce((n, m) => n + modes[m], 0);
+  const parts = rest.map((m) => [m, Math.max(4, height * modes[m] / all)]);
+  return [[top, height - parts.reduce((n, [, h]) => n + h, 0)], ...parts];
+}
+
+class UsageChart {
+  constructor(id) {
+    this.id = id;
+    this.el = document.createElement("div");
+    this.el.className = "chart";
+    this.el.style.setProperty("--accent", unitColor(id));
+    this.el.innerHTML = `<h3></h3><div class="chart-wrap"><canvas></canvas><div class="tooltip" hidden></div></div><div class="legend"></div>`;
+    this.cv = this.el.querySelector("canvas");
+    this.tip = this.el.querySelector(".tooltip");
+    for (const type of ["mousemove", "click"]) this.cv.addEventListener(type, (e) => this.hover(e));
+    this.cv.addEventListener("mouseleave", () => { this.tip.hidden = true; this.draw(); });
+  }
+
+  // max: 縦軸の上限 (時間)。エアコンどうしを見比べられるよう、全部のグラフでそろえる
+  show(name, data, max) {
+    Object.assign(this, { data, max, rows: data.rows.map((r) => r[this.id]) });
+    const sum = (key) => this.rows.reduce((n, r) => n + (r?.[key] ?? 0), 0);
+    const on = sum("on"), rec = sum("rec");
+    this.el.querySelector("h3").textContent = `${name}　${!rec ? "この期間の記録はありません" : on ? `合計 ${fmtSpan(on)}` : "運転なし"}` +
+      (on && rec >= 86400 ? `（1日あたり ${fmtSpan(on / (rec / 86400))}）` : "");
+    const modes = Object.keys(MODE_COLORS).filter((m) => this.rows.some((r) => r?.modes[m]));
+    this.modes = modes;
+    this.el.querySelector(".legend").innerHTML = modes.map((m) => `<span style="--c:${MODE_COLORS[m]}"><i class="sw"></i>${m}</span>`).join("") +
+      (this.rows.some((r) => r?.rec && !r.on) ? `<span style="--c:var(--muted)"><i class="sw zero"></i>運転なし</span>` : "") +
+      (this.rows.some((r) => r?.missing > MISSING_MIN) ? `<span><i class="sw gap"></i>記録なし</span>` : "");
+    this.draw();
+  }
+
+  draw(at) {
+    if (!this.data) return;
+    const cv = this.cv, dpr = window.devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+    if (!W) return;
+    cv.width = W * dpr; cv.height = H * dpr;
+    const ctx = cv.getContext("2d");
+    ctx.scale(dpr, dpr);
+    const css = getComputedStyle(document.documentElement);
+    const muted = css.getPropertyValue("--muted"), line = css.getPropertyValue("--line");
+    ctx.font = "11px system-ui, sans-serif";
+    const n = this.rows.length, slot = (W - USAGE_LEFT - PAD.r) / n, bar = Math.min(48, slot * .7), bottom = H - PAD.b;
+    const step = [1, 2, 3, 6].find((s) => s >= this.max / 5) ?? niceStep(this.max, 5), top = Math.ceil(this.max / step) * step;
+    const y = (h) => bottom - h / top * (bottom - PAD.t);
+    this.slot = slot;
+    if (at != null) { ctx.fillStyle = line; ctx.globalAlpha = .6; ctx.fillRect(USAGE_LEFT + slot * at, PAD.t, slot, bottom - PAD.t); ctx.globalAlpha = 1; }
+    ctx.strokeStyle = line; ctx.fillStyle = muted; ctx.textAlign = "right"; ctx.textBaseline = "middle";
+    for (let h = 0; h <= top; h += step) {
+      ctx.beginPath(); ctx.moveTo(USAGE_LEFT, y(h) + .5); ctx.lineTo(W - PAD.r, y(h) + .5); ctx.stroke();
+      ctx.fillText(`${h}時間`, USAGE_LEFT - 4, y(h));
+    }
+    const unit = this.data.monthly ? "月" : "日", every = [1, 2, 5, 10].find((s) => slot * s >= 30) ?? 10;
+    ctx.textAlign = "center"; ctx.textBaseline = "top";
+    this.rows.forEach((r, i) => {
+      const left = USAGE_LEFT + slot * i + (slot - bar) / 2, k = i + 1;
+      if (k === this.data.today) { ctx.fillStyle = css.getPropertyValue("--text"); ctx.font = "bold 11px system-ui, sans-serif"; }
+      if (every <= 2 ? i % every === 0 : k === 1 || k % every === 0) ctx.fillText(`${k}${unit}`, left + bar / 2, bottom + 4);
+      ctx.fillStyle = muted; ctx.font = "11px system-ui, sans-serif";
+      if (!r) return;
+      if (r.rec && !r.on) ctx.fillRect(left, bottom - 2, bar, 2);  // 記録はあるが、運転しなかった
+      const h = r.on / 3600;
+      if (h) {
+        let base = bottom;
+        for (const [m, px] of modeHeights(r.modes, Math.max(1, bottom - y(h)))) {  // 下から積む
+          ctx.fillStyle = MODE_COLORS[m];
+          ctx.fillRect(left, base - px, bar, px);
+          base -= px;
+        }
+      }
+      if (r.missing > MISSING_MIN) {  // 記録のない時間は、運転していた時間の上に斜線で積む
+        const a = y(h + r.missing / 3600), b = y(h);
+        ctx.save();
+        ctx.beginPath(); ctx.rect(left, a, bar, b - a); ctx.clip();
+        ctx.strokeStyle = muted; ctx.globalAlpha = .5; ctx.beginPath();
+        for (let p = left - (b - a); p < left + bar; p += 6) { ctx.moveTo(p, b); ctx.lineTo(p + b - a, a); }
+        ctx.stroke(); ctx.restore();
+      }
+      ctx.fillStyle = muted;
+    });
+  }
+
+  hover(e) {
+    if (!this.slot) return;
+    const rect = this.cv.getBoundingClientRect(), mx = e.clientX - rect.left, i = Math.floor((mx - USAGE_LEFT) / this.slot);
+    if (i < 0 || i >= this.rows.length) { this.tip.hidden = true; this.draw(); return; }
+    const { monthly, year, month, today } = this.data, r = this.rows[i];
+    this.draw(i);
+    this.tip.innerHTML = `<div>${monthly ? `${year}年${i + 1}月` : `${month}月${i + 1}日`}${i + 1 === today ? "（途中）" : ""}</div>` +
+      (!r ? "<div>記録なし</div>" : (r.rec ? `<div>運転: <b>${fmtSpan(r.on)}</b></div>` : "") +
+        this.modes.filter((m) => r.modes[m]).map((m) => `<div style="--c:${MODE_COLORS[m]}"><i class="sw"></i>${m}: <b>${fmtSpan(r.modes[m])}</b></div>`).join("") +
+        (r.missing > MISSING_MIN ? `<div><i class="sw gap"></i>記録なし: <b>${fmtSpan(r.missing)}</b></div>` : ""));
+    this.tip.hidden = false;
+    const room = rect.width - this.tip.offsetWidth;
+    this.tip.style.left = `${Math.max(0, mx + 14 > room ? Math.min(room, mx - this.tip.offsetWidth - 14) : mx + 14)}px`;
+    this.tip.style.top = "10px";
+  }
+}
+
+const USAGE_KEY = "nas-temp.usage";
+const usageCharts = new Map();  // エアコンの番号 -> UsageChart
+let usageBy = "day", usageAt = null, usageSeq = 0, usageData = null;  // usageAt: 見ている期間 [年, 月]。null なら今日を含む期間
+try { if (localStorage.getItem(USAGE_KEY) === "month") usageBy = "month"; } catch (e) { /* 日別のまま */ }
+
+async function loadUsage() {
+  const units = airInfo?.enabled && airInfo.usage !== false ? airInfo.units.filter((u) => u.items.includes("運転")) : [], seq = ++usageSeq;
+  let data = null;
+  if (units.length) {
+    try {
+      const res = await fetch(`api/airtime?by=${usageBy}` + (usageAt ? `&year=${usageAt[0]}&month=${usageAt[1]}` : ""));
+      if (res.ok) data = await res.json();  // 画面だけ新しいときは、この欄ごと出さない
+    } catch (e) { return; }
+  }
+  if (seq !== usageSeq) return;  // 読んでいる間に期間を変えた
+  usageData = data;
+  $("usage").hidden = !data;
+  for (const [id, c] of usageCharts) if (!units.some((u) => u.id === id)) { c.el.remove(); usageCharts.delete(id); }
+  if (!data) return;
+  $("usage-period").textContent = data.monthly ? `${data.year}年` : `${data.year}年${data.month}月`;
+  $("usage-by").querySelectorAll("button").forEach((b) => b.classList.toggle("active", b.dataset.by === usageBy));
+  $("usage-move").querySelector('[data-move="-1"]').disabled = !data.older;
+  $("usage-move").querySelector('[data-move="1"]').disabled = !data.newer;
+  const high = Math.max(0, ...data.rows.flatMap((r) => units.map((u) => r[u.id]).filter(Boolean)
+    .map((t) => t.on + (t.missing > MISSING_MIN ? t.missing : 0)))) / 3600;
+  for (const u of units) {
+    if (!usageCharts.has(u.id)) usageCharts.set(u.id, new UsageChart(u.id));
+    const c = usageCharts.get(u.id);
+    $("usage-charts").append(c.el);  // 設定の順に並べる
+    c.show(u.name, data, Math.max(4, high));
+  }
+}
+
+$("usage-by").addEventListener("click", (e) => {
+  const by = e.target.closest("button")?.dataset.by;
+  if (!by || by === usageBy) return;
+  usageBy = by;
+  usageAt = null;
+  try { localStorage.setItem(USAGE_KEY, by); } catch (err) { /* 覚えられなくても表示は変える */ }
+  loadUsage();
+});
+$("usage-move").addEventListener("click", (e) => {
+  const move = +e.target.closest("button")?.dataset.move;
+  if (!move || !usageData) return;
+  const { monthly, year, month } = usageData, d = new Date(year, monthly ? move * 12 : month - 1 + move, 1), now = usageData.now;
+  usageAt = d.getFullYear() === now[0] && (monthly || d.getMonth() + 1 === now[1]) ? null : [d.getFullYear(), d.getMonth() + 1];
+  loadUsage();
+});
 
 let view = location.hash === "#air" ? "air" : "nas";
 
@@ -740,7 +911,7 @@ async function loadAir() {
 const OUTDOOR_NOTES = { wfrac: "停止中は記録しません", echonet: "停止中は正しく取れないことがあります" };
 
 function renderAir() {
-  $("air-now").innerHTML = airInfo.units.map(({ name, values: v, error, last_success: last, model, items, note, moved, type }) => {
+  $("air-now").innerHTML = airInfo.units.map(({ id, name, values: v, error, last_success: last, model, items, note, moved, type }) => {
     const cards = [];
     if (items.includes("運転")) {
       const text = v?.on == null ? "—" : v.on ? v.mode ?? "運転中" : "停止";
@@ -753,7 +924,7 @@ function renderAir() {
     // アドレスを自動で切り替えたことは、1 週間知らせる
     const changed = moved && Date.now() / 1000 - moved.ts < 7 * 86400
       ? `<p class="muted note moved">${esc(fmtTime(moved.ts, true))} に、変わったアドレス（${esc(moved.from)} から）へ自動で切り替えました。</p>` : "";
-    return `<section><h2>${esc(name)} <span class="muted note">${esc(meta)}</span></h2>` +
+    return `<section style="--accent:${unitColor(id)}"><h2>${esc(name)} <span class="muted note">${esc(meta)}</span></h2>` +
       (error ? `<div class="error">${esc(error)}${note ? `<br>${esc(note)}` : ""}</div>` : "") +
       `<div class="cards">${cards.map(([n, value, unit, color]) => `
         <div class="card" style="--c:${color}">
@@ -866,11 +1037,12 @@ function resetCharts() {
 }
 
 const allCharts = () => [...charts, ...smartCharts.values(), ...airCharts.values()];
-darkMode.addEventListener("change", () => allCharts().forEach((c) => c.draw()));  // 明るさの切り替えにすぐ合わせる
+const drawAll = () => [...allCharts(), ...usageCharts.values()].forEach((c) => c.draw());
+darkMode.addEventListener("change", drawAll);  // 明るさの切り替えにすぐ合わせる
 // 見えている画面のグラフだけを読む
-const loadCharts = () => (view === "air" ? Promise.all([...airCharts.values()].map((c) => c.load())) : Promise.all([...charts.map((c) => c.load()), loadSmartCharts()]));
+const loadCharts = () => (view === "air" ? Promise.all([...[...airCharts.values()].map((c) => c.load()), loadUsage()]) : Promise.all([...charts.map((c) => c.load()), loadSmartCharts()]));
 
-window.addEventListener("resize", () => allCharts().forEach((c) => c.draw()));
+window.addEventListener("resize", drawAll);
 // 選んだ期間はブラウザに覚えさせ、次に開いたときも同じ期間で表示する (保存できない環境では 24 時間から)
 const RANGE_KEY = "nas-temp.hours";
 const markRange = () => document.querySelectorAll(".periods button")
@@ -1044,6 +1216,7 @@ async function openAir() {
   $("air-enabled").checked = airInfo.enabled;
   $("air-fields").hidden = !airInfo.enabled;
   $("air-search").checked = airInfo.search;
+  $("air-usage").checked = airInfo.usage !== false;
   airInfo.units.forEach(addAirUnit);
   $("air-every").innerHTML = airInfo.interval.options.map((s) =>
     `<option value="${s}"${s === airInfo.interval.sec ? " selected" : ""}>${fmtEvery(s)}ごと</option>`).join("");
@@ -1058,7 +1231,7 @@ airBox.querySelector("form").addEventListener("submit", async (e) => {
   $("air-save").disabled = true;
   $("air-save").textContent = "確かめています…";  // 新しく足したエアコンには、実際につないでみる
   try {
-    const body = { enabled: $("air-enabled").checked, search: $("air-search").checked, interval: +$("air-every").value,
+    const body = { enabled: $("air-enabled").checked, search: $("air-search").checked, usage: $("air-usage").checked, interval: +$("air-every").value,
       units: [...$("air-units").children].map((el) => ({ id: el.dataset.id ? +el.dataset.id : null, name: field(el, "name").value.trim(),
         type: field(el, "type").value, address: field(el, "address").value.trim(),
         items: [...el.querySelectorAll(".air-items input:checked")].map((c) => c.value) })) };

@@ -14,12 +14,13 @@ import time
 import zipfile
 import zlib
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import air
+import airtime
 from collector import collect, cpu_temperatures
 from snmp import SnmpClient, SnmpError
 
@@ -333,8 +334,8 @@ def collector_loop():
 # ---- エアコン (設定画面で有効にしたときだけ) ----
 # NAS の温度の記録を遅らせたり止めたりしないよう、別のスレッドで読む.
 # units: [{id, name, type, address, items, model, key}]. id は記録の項目名に使う番号で、名前やアドレスを変えても変わらない.
-# search: 続けて読めないときに、アドレスが変わったとみて家の中を探し直すか. ids: 外したエアコンをまた登録したときに同じ番号に戻すための控え. overlay: NAS の温度のグラフに重ねる項目
-AIR_DEFAULT = {"enabled": False, "search": True, "units": [], "overlay": [], "ids": {}}
+# search: 続けて読めないときに、アドレスが変わったとみて家の中を探し直すか. ids: 外したエアコンをまた登録したときに同じ番号に戻すための控え. overlay: NAS の温度のグラフに重ねる項目. usage: 稼働時間のグラフを出すか (記録には関係しない)
+AIR_DEFAULT = {"enabled": False, "search": True, "units": [], "overlay": [], "usage": True, "ids": {}}
 AIR_MAX_UNITS = 8
 AIR_SEARCH_AFTER, AIR_SEARCH_EVERY = 300, 3600  # 読めなくなって 5 分で探し、見つからなければ 1 時間ごとに探す
 air_conf: dict = dict(AIR_DEFAULT)  # 変えるときは中身を書き換えず、丸ごと差し替える
@@ -451,7 +452,7 @@ def air_info() -> dict:
         now = dict(air_state)
     empty = {"ts": None, "values": None, "error": None, "last_success": None, "note": None}
     # key (機器の番号) は画面に出す必要がないので返さない
-    return {"enabled": conf["enabled"], "search": conf["search"], "overlay": conf["overlay"], "choices": list(air.ITEMS), "max_units": AIR_MAX_UNITS,
+    return {"enabled": conf["enabled"], "search": conf["search"], "overlay": conf["overlay"], "usage": conf["usage"], "choices": list(air.ITEMS), "max_units": AIR_MAX_UNITS,
             "units": [{**{k: v for k, v in u.items() if k != "key"}, **now.get(u["id"], empty)} for u in conf["units"]],
             "types": [{"id": k, **{n: t[n] for n in ("label", "verified", "note")}} for k, t in air.TYPES.items()],
             "interval": {"sec": record_sec("air"), "options": interval_options("air")}}
@@ -470,8 +471,8 @@ def update_air(new: dict) -> str | None:
             save_air({**old, "enabled": False})
             log.info("エアコンの記録を止めました")
             return None
-        units, sec = new.get("units"), new.get("interval")
-        if new.get("enabled") is not True or type(new.get("search")) is not bool or type(sec) is not int or sec not in interval_options("air") \
+        units, sec, show_usage = new.get("units"), new.get("interval"), new.get("usage", old["usage"])
+        if new.get("enabled") is not True or type(new.get("search")) is not bool or type(show_usage) is not bool or type(sec) is not int or sec not in interval_options("air") \
                 or not isinstance(units, list) or len(units) > AIR_MAX_UNITS:
             return "エアコンの設定の内容が不正です"
         if not units:
@@ -514,7 +515,7 @@ def update_air(new: dict) -> str | None:
             ids[known] = u["id"]
         save_intervals({k: sec for k in AIR_KINDS})
         overlay = [s for s in old["overlay"] if s in overlay_choices(out)]
-        save_air({"enabled": True, "search": new["search"], "units": out, "overlay": overlay, "ids": ids})
+        save_air({"enabled": True, "search": new["search"], "units": out, "overlay": overlay, "usage": show_usage, "ids": ids})
         log.info("エアコンの設定を変更: %s", " / ".join(f"{u['name']} ({', '.join(u['items'])})" for u in out))
         return None
 
@@ -561,6 +562,77 @@ def history(hours: float, kind: str = "temp", to: int | None = None) -> dict:
             "gap_sec": max(bucket, *used) * 3}
 
 
+# ---- エアコンの稼働時間 (日ごと・月ごと) ----
+# 終わった日の分は変わらないので、一度計算したら覚えておく (消すのは、記録を削除したときと読み込んだとき)
+usage_cache: dict = {}  # date -> {エアコンの番号: airtime.total の結果}
+usage_lock = threading.Lock()
+
+
+def forget_usage():
+    with usage_lock:
+        usage_cache.clear()
+
+
+def midnight(d: date) -> int:
+    return int(datetime(d.year, d.month, d.day).timestamp())
+
+
+def day_usage(con, day: date, now: int) -> dict:
+    if day in usage_cache:
+        return usage_cache[day]
+    since, until, margin = midnight(day), midnight(day + timedelta(days=1)), 2 * 3600  # 前後の日にまたがる区間も読む
+    units: dict = {}
+    for ts, sensor, value in con.execute("SELECT ts, sensor, value FROM readings WHERE kind = 'airrun' AND ts >= ? AND ts < ? ORDER BY ts",
+                                         (since - margin, until + margin)):
+        unit, _, name = sensor.partition(" ")
+        units.setdefault(unit, {}).setdefault(ts, {})[name] = value
+    with choices_lock:
+        changes = [[0, RECORD_SEC["airrun"]], *intervals.get("airrun", [])]
+    # 間隔を変えた直後の区間は、変えた時刻より 1 分未満だけ早い時刻で記録される
+    sec_at = lambda ts: next(sec for start, sec in reversed(changes) if start <= ts + 59)  # noqa: E731
+    out = {unit: airtime.total(airtime.spans([(t, v) for t, v in rows.items() if "運転" in v], sec_at), since, until)
+           for unit, rows in units.items()}
+    if now > until + margin:
+        usage_cache[day] = out
+    return out
+
+
+def usage(year: int | None, month: int | None, monthly: bool) -> dict:
+    """monthly なら year 年の月ごと、そうでなければ year 年 month 月の日ごとの稼働時間 (秒). 省略時は今日を含む期間."""
+    now = int(time.time())
+    today = date.fromtimestamp(now)
+    year, month = year or today.year, 1 if monthly else month or today.month
+    begin = date(year, month, 1)
+    stop = date(year + 1, 1, 1) if monthly or month == 12 else date(year, month + 1, 1)
+    ids = [str(u["id"]) for u in air_conf["units"] if "運転" in u["items"]] if air_conf["enabled"] else []
+    recorded_to = now - now % record_sec("airrun")  # 集めている途中の区間は、まだ記録されていない
+    rows = [{} for _ in range(12 if monthly else (stop - begin).days)]
+    with usage_lock, db_connect() as con:
+        first = {}
+        for i in ids:
+            row = con.execute("SELECT ts FROM readings WHERE kind = 'airrun' AND sensor = ? ORDER BY ts LIMIT 1", (f"{i} 運転",)).fetchone()
+            if row:
+                first[i] = row[0]
+        day = max(begin, date.fromtimestamp(min(first.values()))) if first else stop
+        while day < min(stop, today + timedelta(days=1)):
+            found, row = day_usage(con, day, now), rows[day.month - 1 if monthly else day.day - 1]
+            since, until = midnight(day), midnight(day + timedelta(days=1))
+            for i in ids:
+                span = min(until, recorded_to) - max(since, first.get(i, math.inf))
+                if span <= 0:  # まだ記録を始めていない
+                    continue
+                t = found.get(i) or {"on": 0, "rec": 0, "modes": {}}
+                t = {**t, "missing": max(0, span - t["rec"])}
+                row[i] = {**airtime.add(row[i], t), "missing": row[i]["missing"] + t["missing"]} if i in row else t
+            day += timedelta(days=1)
+    for row in rows:
+        for t in row.values():
+            t.update(on=round(t["on"]), rec=round(t["rec"]), missing=round(t["missing"]), modes={k: round(v) for k, v in t["modes"].items()})
+    return {"monthly": monthly, "year": year, "month": None if monthly else month, "rows": rows,
+            "older": bool(first) and min(first.values()) < midnight(begin), "newer": stop <= today, "now": [today.year, today.month],
+            "today": (today.month if monthly else today.day) if begin <= today < stop else None}
+
+
 # ---- 記録データの管理 (年ごとの削除・書き出し) ----
 
 def year_range(year: int) -> tuple:
@@ -602,6 +674,7 @@ def delete_years(years: list) -> int:
             con.close()
         except sqlite3.Error as e:
             log.warning("データベースの詰め直しに失敗しました: %s", e)
+    forget_usage()
     return deleted
 
 
@@ -706,6 +779,7 @@ def import_data(f) -> dict:
         con.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()  # 書き込み用の一時ファイル (-wal) を小さく戻す
     finally:
         con.close()
+    forget_usage()
     log.info("記録を %d 件読み込みました (%d 件はすでにあるため追加せず)", added, total - added)
     return {"added": added, "skipped": total - added}
 
@@ -764,6 +838,15 @@ class Handler(SimpleHTTPRequestHandler):
             except ValueError:
                 return self._json({"error": "hours か to が不正です"}, 400)
             return self._json(history(hours, kind, to))
+        if url.path == "/api/airtime":
+            q = parse_qs(url.query)
+            try:
+                year, month = (int(q[k][0]) if k in q else None for k in ("year", "month"))
+            except ValueError:
+                year = 0
+            if year is not None and not 2000 <= year <= 2999 or month is not None and not 1 <= month <= 12:
+                return self._json({"error": "year か month が不正です"}, 400)
+            return self._json(usage(year, month, q.get("by") == ["month"]))
         if url.path == "/api/settings":
             return self._json(settings())
         if url.path == "/api/air":
