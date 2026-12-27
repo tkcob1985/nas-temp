@@ -193,10 +193,11 @@ function niceStep(range, target) {
 }
 
 class Chart {
-  constructor({ kind, title, unit, fixed, hideWhenEmpty, small, minHours, count, note, prefix, rate, box = "charts" }) {
+  constructor({ kind, title, unit, fixed, snap, hideWhenEmpty, small, minHours, count, note, prefix, rate, box = "charts" }) {
     // title の {間隔} には、記録の間隔 (5分など) が入る
+    // snap: 縦軸の上下の端を、データが収まる範囲で、この値の倍数にそろえる
     // prefix: 系列名がこれで始まるものだけを描き、凡例からは prefix を省く (ディスクごとのグラフ用)
-    Object.assign(this, { kind, title, unit, fixed, hideWhenEmpty, minHours, count, prefix, rate });
+    Object.assign(this, { kind, title, unit, fixed, snap, hideWhenEmpty, minHours, count, prefix, rate });
     this.fmt = rate ? (v) => `${fmtRate(v)}/秒` : (v) => `${v}${unit}`;       // 吹き出しの値
     this.fmtAxis = rate ? fmtRate : (v) => `${+v.toFixed(1)}${unit}`;           // 縦軸の目盛り
     this.hidden = new Set();
@@ -375,13 +376,17 @@ class Chart {
     if (this.fixed) [lo, hi] = this.fixed;
     else if (this.count) { lo = 0; hi = Math.max(4, Math.ceil(Math.max(...vals) * 1.2)); }  // 件数は 0 から
     else if (this.rate) { lo = 0; hi = Math.max(1, ...vals) * 1.05; }
-    else {
+    else if (this.snap) {
+      lo = Math.floor(Math.min(...vals) / this.snap) * this.snap; hi = Math.ceil(Math.max(...vals) / this.snap) * this.snap;
+      if (lo === hi) lo ? lo -= this.snap : hi += this.snap;
+    } else {
       lo = Math.floor(Math.min(...vals) - 2); hi = Math.ceil(Math.max(...vals) + 2);
       if (this.unit === "%") { lo = Math.max(0, lo); hi = Math.min(100, hi); }
     }
     let yStep = niceStep(hi - lo, H < 200 ? 3 : 5);
+    if (this.snap) yStep = this.snap * (hi - lo > this.snap * 6 ? 2 : 1);
     if (this.count) yStep = Math.max(1, Math.round(yStep));
-    lo = Math.floor(lo / yStep) * yStep; hi = Math.ceil(hi / yStep) * yStep;
+    if (!this.snap) { lo = Math.floor(lo / yStep) * yStep; hi = Math.ceil(hi / yStep) * yStep; }
     const x = (t) => PAD.l + (t - t0) / (t1 - t0) * (W - PAD.l - PAD.r);
     const y = (v) => PAD.t + (hi - v) / (hi - lo) * (H - PAD.t - PAD.b);
     const gap = Math.max(hist.gap_sec ?? hist.bucket_sec * 3, 180);  // これより空いたら、記録が途切れているとみなす
@@ -392,7 +397,7 @@ class Chart {
     // グリッドと Y 軸
     ctx.strokeStyle = line; ctx.fillStyle = muted; ctx.lineWidth = 1;
     ctx.textAlign = "right"; ctx.textBaseline = "middle";
-    for (let v = lo; v <= hi + 1e-9; v += yStep) {
+    for (let v = Math.ceil(lo / yStep) * yStep; v <= hi + 1e-9; v += yStep) {
       ctx.beginPath(); ctx.moveTo(PAD.l, y(v) + .5); ctx.lineTo(W - PAD.r, y(v) + .5); ctx.stroke();
       ctx.fillText(this.fmtAxis(v), PAD.l - 6, y(v));
     }
@@ -630,7 +635,7 @@ const fetchRange = async (kind, like) =>
 
 const charts = [
   new TempChart({ kind: "temp", title: "温度（{間隔}ごとの平均）", unit: "℃" }),
-  new Chart({ kind: "cpu", title: "使用率（{間隔}ごとの平均）", unit: "%", fixed: [0, 100], small: true }),
+  new Chart({ kind: "cpu", title: "使用率（{間隔}ごとの平均）", unit: "%", snap: 10, small: true }),
   new Chart({ kind: "net", title: "通信量（1秒あたり・{間隔}ごとの平均）", rate: true, hideWhenEmpty: true, small: true }),
   new Chart({ kind: "volume", title: "ボリューム使用率（{間隔}ごと）", unit: "%", fixed: [0, 100],
               hideWhenEmpty: true, small: true, minHours: 720 }),
