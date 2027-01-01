@@ -757,8 +757,17 @@ class UsageChart {
     this.tip = this.el.querySelector(".tooltip");
     for (const type of ["mousemove", "click"]) this.cv.addEventListener(type, (e) => this.hover(e));
     this.cv.addEventListener("mouseleave", () => { this.tip.hidden = true; this.draw(); });
+    // 過去へ動かす操作は、温度のグラフと同じ
+    this.cv.addEventListener("wheel", (e) => Chart.prototype.wheel.call(this, e), { passive: false });
+    this.cv.addEventListener("pointerdown", (e) => Chart.prototype.swipe.call(this, e));
   }
 
+  get hist() { return { now: usageRange()[0] }; }  // 動かす前の位置。稼働時間は、表示の終わりではなく始まりで数える
+  get end() { return usageFrom; }
+  canPan() { return !!this.slot && usageCanPan(); }
+  panTo(base, px) { moveUsage(base + px / this.slot); }
+
+  // data: { monthly, dates: [[年, 月, 日]], rows, today }。today は今日 (今月) の位置で、表示していなければ -1
   // max: 縦軸の上限 (時間)。エアコンどうしを見比べられるよう、全部のグラフでそろえる
   show(name, data, max) {
     Object.assign(this, { data, max, rows: data.rows.map((r) => r[this.id]) });
@@ -794,12 +803,17 @@ class UsageChart {
       ctx.beginPath(); ctx.moveTo(USAGE_LEFT, y(h) + .5); ctx.lineTo(W - PAD.r, y(h) + .5); ctx.stroke();
       ctx.fillText(`${h}時間`, USAGE_LEFT - 4, y(h));
     }
-    const unit = this.data.monthly ? "月" : "日", every = [1, 2, 5, 10].find((s) => slot * s >= 30) ?? 10;
+    const { monthly, dates, today } = this.data, every = [1, 2, 5, 10].find((s) => slot * s >= 30) ?? 10;
+    const num = (i) => dates[i][monthly ? 1 : 2], near = Math.ceil(30 / slot);
+    // 年や月の変わり目は必ず書き、それと重なる手前の目盛りは省く
+    const label = (i) => num(i) === 1 ? `${dates[i][monthly ? 0 : 1]}/1`
+      : (every === 2 ? num(i) % 2 === 0 : num(i) % every) || dates.slice(i + 1, i + near).some((d) => d[monthly ? 1 : 2] === 1) ? ""
+      : `${num(i)}${monthly ? "月" : "日"}`;
     ctx.textAlign = "center"; ctx.textBaseline = "top";
     this.rows.forEach((r, i) => {
-      const left = USAGE_LEFT + slot * i + (slot - bar) / 2, k = i + 1;
-      if (k === this.data.today) { ctx.fillStyle = css.getPropertyValue("--text"); ctx.font = "bold 11px system-ui, sans-serif"; }
-      if (every <= 2 ? i % every === 0 : k === 1 || k % every === 0) ctx.fillText(`${k}${unit}`, left + bar / 2, bottom + 4);
+      const left = USAGE_LEFT + slot * i + (slot - bar) / 2;
+      if (i === today) { ctx.fillStyle = css.getPropertyValue("--text"); ctx.font = "bold 11px system-ui, sans-serif"; }
+      ctx.fillText(label(i), left + bar / 2, bottom + 4);
       ctx.fillStyle = muted; ctx.font = "11px system-ui, sans-serif";
       if (!r) return;
       if (r.rec && !r.on) ctx.fillRect(left, bottom - 2, bar, 2);  // 記録はあるが、運転しなかった
@@ -828,9 +842,9 @@ class UsageChart {
     if (!this.slot) return;
     const rect = this.cv.getBoundingClientRect(), mx = e.clientX - rect.left, i = Math.floor((mx - USAGE_LEFT) / this.slot);
     if (i < 0 || i >= this.rows.length) { this.tip.hidden = true; this.draw(); return; }
-    const { monthly, year, month, today } = this.data, r = this.rows[i];
+    const { monthly, dates, today } = this.data, r = this.rows[i], [year, month, day] = dates[i];
     this.draw(i);
-    this.tip.innerHTML = `<div>${monthly ? `${year}年${i + 1}月` : `${month}月${i + 1}日`}${i + 1 === today ? "（途中）" : ""}</div>` +
+    this.tip.innerHTML = `<div>${year}年${month}月${monthly ? "" : `${day}日`}${i === today ? "（途中）" : ""}</div>` +
       (!r ? "<div>記録なし</div>" : (r.rec ? `<div>運転: <b>${fmtSpan(r.on)}</b></div>` : "") +
         this.modes.filter((m) => r.modes[m]).map((m) => `<div style="--c:${MODE_COLORS[m]}"><i class="sw"></i>${m}: <b>${fmtSpan(r.modes[m])}</b></div>`).join("") +
         (r.missing > MISSING_MIN ? `<div><i class="sw gap"></i>記録なし: <b>${fmtSpan(r.missing)}</b></div>` : ""));
@@ -843,28 +857,121 @@ class UsageChart {
 
 const USAGE_KEY = "nas-temp.usage";
 const usageCharts = new Map();  // エアコンの番号 -> UsageChart
-let usageBy = "day", usageAt = null, usageSeq = 0, usageData = null;  // usageAt: 見ている期間 [年, 月]。null なら今日を含む期間
+// 日や月は通し番号 (slot) で扱う。サーバーは日別なら 1 か月、月別なら 1 年ずつ返すので、その単位 (period) で読んでつなぐ
+// usageFrom: 表示の始まり (スクロール中は小数もある)。null なら今月の 1 日 (月別なら今年の 1 月)。usageSpan: 1 画面に出す数。usageLast: 今日 (今月)
+let usageBy = "day", usageFrom = null, usageSpan = 31, usageLast = null, usageSeq = 0, usageFilling = false;
+let usagePeriods = new Map();  // 読み込んだ分
 try { if (localStorage.getItem(USAGE_KEY) === "month") usageBy = "month"; } catch (e) { /* 日別のまま */ }
 
-async function loadUsage() {
-  const units = airInfo?.enabled && airInfo.usage !== false ? airInfo.units.filter((u) => u.items.includes("運転")) : [], seq = ++usageSeq;
-  let data = null;
-  if (units.length) {
-    try {
-      const res = await fetch(`api/airtime?by=${usageBy}` + (usageAt ? `&year=${usageAt[0]}&month=${usageAt[1]}` : ""));
-      if (res.ok) data = await res.json();  // 画面だけ新しいときは、この欄ごと出さない
-    } catch (e) { return; }
+const usageSlot = (y, m, d) => (usageBy === "day" ? Date.UTC(y, m - 1, d) / 864e5 : y * 12 + m - 1);
+function usageDate(slot) {
+  if (usageBy === "month") return [Math.floor(slot / 12), slot % 12 + 1, 1];
+  const d = new Date(slot * 864e5);
+  return [d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate()];
+}
+const periodOf = (slot) => { const [y, m] = usageDate(slot); return usageBy === "day" ? y * 12 + m - 1 : y; };
+const periodStart = (p) => (usageBy === "day" ? usageSlot(Math.floor(p / 12), p % 12 + 1, 1) : p * 12);
+const usageUnits = () => (airInfo?.enabled && airInfo.usage !== false ? airInfo.units.filter((u) => u.items.includes("運転")) : []);
+
+const usageHome = () => periodStart(periodOf(usageLast));  // 何もしていないときの始まり
+const periodLength = (p) => periodStart(p + 1) - periodStart(p);
+
+// 表示する期間 [始まり, 終わり]。まだ来ていない日も、月の終わりまで場所をとる
+function usageRange() {
+  const from = Math.round(usageFrom ?? usageHome());
+  return [from, from + (from === usageHome() ? periodLength(periodOf(from)) : usageSpan) - 1];
+}
+// 読む期間。まだ来ていない期間は読まない
+function usageNeeds() {
+  const [from, to] = usageRange(), out = [];
+  for (let p = periodOf(from); p <= periodOf(Math.min(to, usageLast)); p++) out.push(p);
+  return out;
+}
+// 表示に要るのに、まだ読んでいない分
+const usageMissing = () => (usageLast == null ? [] : usageNeeds().filter((p) => !usagePeriods.has(p)));
+// 記録の始まり。それより前の記録が残っているときは、ひとつ前の期間までとし、読んだら決め直す
+function usageFirst() {
+  for (const p of [...usagePeriods.keys()].sort((a, b) => a - b)) {
+    const { older, rows } = usagePeriods.get(p), i = rows.findIndex((r) => Object.keys(r).length);
+    if (older) return periodStart(p - 1);
+    if (i >= 0) return periodStart(p) + i;
   }
-  if (seq !== usageSeq) return;  // 読んでいる間に期間を変えた
-  usageData = data;
-  $("usage").hidden = !data;
+  return usageLast;
+}
+const usageMin = () => periodStart(periodOf(usageFirst()));  // 記録が始まった月の 1 日まで動かせる
+const usageCanPan = () => usageLast != null && usageMin() < usageHome();
+const clampUsage = (from) => { const v = Math.max(from, usageMin()); return v >= usageHome() ? null : v; };
+
+async function fetchUsage(p) {
+  const [y, m] = p == null ? [] : usageDate(periodStart(p));
+  const res = await fetch(`api/airtime?by=${usageBy}` + (p == null ? "" : `&year=${y}&month=${m}`));
+  return res.ok ? res.json() : null;
+}
+
+// 表示中の期間を読み直す
+async function loadUsage() {
+  const units = usageUnits(), seq = ++usageSeq;
+  if (!units.length) { $("usage").hidden = true; return; }
+  try {
+    const now = await fetchUsage();
+    if (seq !== usageSeq) return;  // 読んでいる間に日別・月別を変えた
+    if (!now) { $("usage").hidden = true; return; }  // 画面だけ新しいときは、この欄ごと出さない
+    usageLast = usageSlot(now.year, now.month ?? now.today, now.today);
+    const got = new Map([[periodOf(usageLast), now]]), rest = usageNeeds().filter((p) => !got.has(p));
+    const data = await Promise.all(rest.map(fetchUsage));
+    if (seq !== usageSeq || data.includes(null)) return;
+    rest.forEach((p, i) => got.set(p, data[i]));
+    usagePeriods = got;  // 削除や読み込みで変わることがあるので、前に読んだ分は捨てる
+  } catch (e) { return; }
+  if (usageFrom != null) usageFrom = clampUsage(usageFrom);
+  showUsage();
+  fillUsage();
+}
+
+// 動かして足りなくなった分だけを、1 つずつ読む
+async function fillUsage() {
+  if (usageFilling) return;
+  usageFilling = true;
+  try {
+    for (let p; (p = usageMissing().at(-1)) != null;) {
+      const by = usageBy, data = await fetchUsage(p);
+      if (by !== usageBy) continue;
+      if (!data) break;
+      usagePeriods.set(p, data);
+      if (usageFrom != null) usageFrom = clampUsage(usageFrom);
+      showUsage();
+    }
+  } catch (e) { /* 次の更新で読み直す */ }
+  usageFilling = false;
+}
+
+function moveUsage(from, span = usageRange()[1] - usageRange()[0] + 1) {
+  const before = String(usageRange());
+  usageSpan = span;
+  usageFrom = clampUsage(from);
+  if (String(usageRange()) === before) return;
+  for (const c of usageCharts.values()) c.tip.hidden = true;
+  showUsage();  // 手元のデータですぐ動かし、足りない分は読み込んでから描き直す
+  fillUsage();
+}
+
+function showUsage() {
+  const units = usageUnits(), monthly = usageBy === "month", [from, to] = usageRange(), dates = [], rows = [];
+  for (let s = from; s <= to; s++) {
+    const p = periodOf(s);
+    dates.push(usageDate(s));
+    rows.push(usagePeriods.get(p)?.rows[s - periodStart(p)] ?? {});
+  }
+  const data = { monthly, dates, rows, today: usageLast <= to ? usageLast - from : -1 };
+  $("usage").hidden = !units.length;
   for (const [id, c] of usageCharts) if (!units.some((u) => u.id === id)) { c.el.remove(); usageCharts.delete(id); }
-  if (!data) return;
-  $("usage-period").textContent = data.monthly ? `${data.year}年` : `${data.year}年${data.month}月`;
+  const text = ([y, m, d]) => (monthly ? `${y}年${m}月` : `${y}/${m}/${d}`);
+  const p = periodOf(from), whole = from === periodStart(p) && to === periodStart(p + 1) - 1;  // ちょうど 1 か月 (1 年)
+  $("usage-period").textContent = !whole ? `${text(dates[0])}〜${text(dates.at(-1))}` : `${dates[0][0]}年${monthly ? "" : `${dates[0][1]}月`}`;
   $("usage-by").querySelectorAll("button").forEach((b) => b.classList.toggle("active", b.dataset.by === usageBy));
-  $("usage-move").querySelector('[data-move="-1"]').disabled = !data.older;
-  $("usage-move").querySelector('[data-move="1"]').disabled = !data.newer;
-  const high = Math.max(0, ...data.rows.flatMap((r) => units.map((u) => r[u.id]).filter(Boolean)
+  $("usage-move").querySelector('[data-move="-1"]').disabled = from <= usageMin();
+  $("usage-move").querySelector('[data-move="1"]').disabled = from >= usageHome();
+  const high = Math.max(0, ...rows.flatMap((r) => units.map((u) => r[u.id]).filter(Boolean)
     .map((t) => t.on + (t.missing > MISSING_MIN ? t.missing : 0)))) / 3600;
   for (const u of units) {
     if (!usageCharts.has(u.id)) usageCharts.set(u.id, new UsageChart(u.id));
@@ -874,20 +981,23 @@ async function loadUsage() {
   }
 }
 
+// ボタンを押したときは、いつも 1 日 (月別なら 1 月) から始まる表示にそろえる
 $("usage-by").addEventListener("click", (e) => {
   const by = e.target.closest("button")?.dataset.by;
-  if (!by || by === usageBy) return;
+  if (!by) return;
+  if (by === usageBy) { if (usageLast != null) moveUsage(usageHome()); return; }  // 今月 (今年) に戻る
   usageBy = by;
-  usageAt = null;
+  usageFrom = usageLast = null;
+  usagePeriods = new Map();
   try { localStorage.setItem(USAGE_KEY, by); } catch (err) { /* 覚えられなくても表示は変える */ }
   loadUsage();
 });
 $("usage-move").addEventListener("click", (e) => {
   const move = +e.target.closest("button")?.dataset.move;
-  if (!move || !usageData) return;
-  const { monthly, year, month } = usageData, d = new Date(year, monthly ? move * 12 : month - 1 + move, 1), now = usageData.now;
-  usageAt = d.getFullYear() === now[0] && (monthly || d.getMonth() + 1 === now[1]) ? null : [d.getFullYear(), d.getMonth() + 1];
-  loadUsage();
+  if (!move || usageLast == null) return;
+  const from = usageRange()[0], now = periodOf(from);
+  const p = move < 0 && from > periodStart(now) ? now : now + move;  // 月の途中から ◀ なら、まずその月の 1 日へ
+  moveUsage(periodStart(p), periodLength(p));
 });
 
 let view = location.hash === "#air" ? "air" : "nas";

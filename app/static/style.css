@@ -68,7 +68,7 @@ h2 .note { margin-left: 8px; }
 #usage-charts .sw.zero { height: 2px; vertical-align: middle; }
 .usage-tools { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 #usage-move { align-items: center; }
-#usage-period { min-width: 80px; text-align: center; font-size: 12px; font-variant-numeric: tabular-nums; }
+#usage-period { min-width: 150px; text-align: center; font-size: 12px; font-variant-numeric: tabular-nums; }
 .ranges button:disabled { opacity: .35; cursor: default; }
 /* 今の状態は、4 項目が 1 行に入る幅 (440px) が取れるだけ、エアコンを横に並べる */
 #air-now { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr)); gap: 8px; margin-bottom: 8px; }
